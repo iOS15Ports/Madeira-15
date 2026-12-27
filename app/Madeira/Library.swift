@@ -1122,6 +1122,11 @@ final class LibraryModel: ObservableObject {
     @Published var overlayFields = ["FPS", "Frame time", "RAM", "Battery"]
     private var launchPresent: UInt64 = 0
     private var launchSurface: UInt64 = 0
+    /// fix/gpt-audit-20261227: a game started inside the Wine desktop. The
+    /// explorer desktop presents its first frame long before the game window
+    /// exists, so a surface present must not end the starting screen at once
+    /// (empty-desktop race); D3D presents still end it immediately.
+    private var launchInDesktop = false
     private var launchStarted = Date()
     /// Read by the starting screen for its elapsed-time line.
     var launchStartedAt: Date { launchStarted }
@@ -1799,6 +1804,7 @@ final class LibraryModel: ObservableObject {
         Self.sessionsThisRun += 1
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchStalled = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
+        launchInDesktop = entry.runsInDesktop
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
         // A disappearing SwiftUI HUD does not always deliver onDisappear on
         // iOS 15 when the session body replaces the library. Never keep a stale hit region.
@@ -1859,8 +1865,13 @@ final class LibraryModel: ObservableObject {
         } else if launching {
             if madeira_frame_count() >= launchPresent + 3 {
                 showGameView(reason: "present")
-            } else if winios_surface_present_count() > launchSurface {
-                showGameView(reason: "surface")
+            } else if winios_surface_present_count() > launchSurface
+                        && (!launchInDesktop || Date().timeIntervalSince(launchStarted) > 12) {
+                // Desktop-mode: the surface that presented first is usually the
+                // empty explorer desktop, not the game. Give the game window a
+                // grace period; a pure-GDI game still reveals via surface after
+                // it, and launchSlow offers the manual button at 30 s.
+                showGameView(reason: launchInDesktop ? "surface-desktop-grace" : "surface")
             } else if Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
             if !launchStalled, Date().timeIntervalSince(launchStarted) > 90 {
                 launchStalled = true
