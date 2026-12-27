@@ -10441,7 +10441,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                     {
                         uint64_t f = hsp, caller = 0, prev_f = 0;
                         unsigned depth = 0;
-                        for (; depth < 65536; depth++, f += 0x20)
+                        for (; depth < 300000; depth++, f += 0x20)
                         {
                             uint64_t lr = 0;
                             if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(f + 0x18),
@@ -10455,7 +10455,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                                  caller ? "" : "<not reached> ", (unsigned long long)caller,
                                  (unsigned long long)prev_f, (unsigned long long)rcx,
                                  (unsigned long long)hsp,
-                                 (depth >= 65536) ? "  (hit 65536-frame cap — caller NOT found, not absent)" : "" );
+                                 (depth >= 300000) ? "  (hit 300000-frame cap — caller NOT found, not absent)" : "" );
                     }
                 }
             }
@@ -16549,7 +16549,7 @@ bus_fatal:
             {
                 uint64_t f = bsp, caller = 0, cframe = 0;
                 unsigned depth = 0;
-                for (; depth < 65536; depth++, f += 0x20)
+                for (; depth < 300000; depth++, f += 0x20)
                 {
                     uint64_t lr = 0;
                     if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(f + 0x18),
@@ -16562,7 +16562,7 @@ bus_fatal:
                          n, (unsigned long long)lr0, depth,
                          caller ? "" : "<not reached> ", (unsigned long long)caller,
                          (unsigned long long)cframe, siginfo->si_addr, pc, (unsigned long long)bsp,
-                         (depth >= 65536) ? "  (hit cap — caller NOT found, not absent)" : "" );
+                         (depth >= 300000) ? "  (hit cap — caller NOT found, not absent)" : "" );
             }
         }
     }
