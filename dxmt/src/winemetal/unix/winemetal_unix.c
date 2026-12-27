@@ -1426,7 +1426,7 @@ _MTLTexture_newTextureView(void *obj) {
       fprintf(stderr, "[tex-view-nil] #%u physical-format fallback also nil\n", vn);
   }
   params->ret = (obj_handle_t)ret;
-  params->gpu_resource_id = madeira_gpu_resource_id(ret);
+  params->gpu_resource_id = ret ? madeira_gpu_resource_id(ret) : 0;
   return STATUS_SUCCESS;
 }
 
