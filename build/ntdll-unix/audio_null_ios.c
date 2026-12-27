@@ -41,6 +41,29 @@
 #include <unistd.h>
 #include <time.h>
 #include <AudioToolbox/AudioToolbox.h>
+#include "audio_clock_guard.h"   /* Upstream Madeira #655 (TimmyTurner51), via BCD 0.1.1009 (thebcd69): ring/clock arithmetic */
+
+/* madeira fix-marker: bcd-audio-clock-guard-1
+ * OFF by default: env.MADEIRA_AUDIO_CLOCK_GUARD=1 enables guarded ring/clock arithmetic.
+ * Read once at stream create so the RT callback only loads an atomic int. */
+static _Atomic int g_clock_guard = -1;
+static int ios_audio_clock_guard_init(void)
+{
+    int v = atomic_load_explicit(&g_clock_guard, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("MADEIRA_AUDIO_CLOCK_GUARD");
+        int expect = -1;
+        v = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        if (atomic_compare_exchange_strong(&g_clock_guard, &expect, v))
+            fprintf(stderr, "[ios_audio] clock-guard rev=compat-audio-clock-guard-1 %s\n",
+                    v ? "on (MADEIRA_AUDIO_CLOCK_GUARD=1)" : "off");
+    }
+    return v;
+}
+static inline int ios_audio_clock_guard_on(void)
+{
+    return atomic_load_explicit(&g_clock_guard, memory_order_relaxed) == 1;
+}
 
 /* Struct/enum mirrors from wine/dlls/mmdevapi/unixlib.h. Repeating the
  * essential layout here avoids include-path drama with Wine's COM
@@ -371,6 +394,11 @@ struct ios_stream {
     /* MADEIRA_AUDIO_RESUME: mach time up to which ios_stream_drain has
      * played this stream's ring by the clock while iOS held the endpoint stopped. */
     uint64_t drain_mach;
+    /* bcd-audio-clock-guard-1 (MADEIRA_AUDIO_CLOCK_GUARD=1): monotonic clock state & telemetry */
+    _Atomic uint64_t pos_reported;
+    _Atomic uint64_t st_past_wr;
+    _Atomic uint32_t pos_backs;
+    _Atomic uint32_t pos_back_max;
 };
 
 /* ml739: one stream object per client, mirroring Wine's CoreAudio driver.
@@ -756,7 +784,13 @@ static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 nframes,
 
     play  = atomic_load_explicit(&s->play_pos, memory_order_relaxed);
     wr    = atomic_load_explicit(&s->write_pos, memory_order_acquire);
-    avail = wr - play;
+    if (ios_audio_clock_guard_on()) {
+        avail = ios_frames_ahead(wr, play);
+        if (wr < play)
+            atomic_fetch_add_explicit(&s->st_past_wr, 1, memory_order_relaxed);
+    } else {
+        avail = wr - play;
+    }
 
     /* frames of THIS stream that cover nframes of device time */
     if (s->sample_rate == dev_rate) need = nframes;
@@ -1574,6 +1608,11 @@ static NTSTATUS ios_create_stream(void *args) {
     s->pending_frames = 0;
     atomic_store(&s->write_pos, 0);
     atomic_store(&s->play_pos, 0);
+    ios_audio_clock_guard_init();
+    atomic_store(&s->pos_reported, 0);
+    atomic_store(&s->st_past_wr, 0);
+    atomic_store(&s->pos_backs, 0);
+    atomic_store(&s->pos_back_max, 0);
 
     if (p->flow == eRender && s->ring)
         ios_dev_attach(s, p->fmt);   /* failure -> null-mode */
@@ -1662,6 +1701,7 @@ static NTSTATUS ios_reset(void *args) {
     /* Drop queued-but-unplayed audio (only legal while stopped). */
     atomic_store(&s->write_pos, 0);
     atomic_store(&s->play_pos, 0);
+    atomic_store(&s->pos_reported, 0);
     s->pending_frames = 0;
     p->result = S_OK;
     return STATUS_SUCCESS;
@@ -2062,8 +2102,13 @@ static NTSTATUS ios_get_current_padding(void *args) {
     if (!s) { if (p->padding) *p->padding = 0; p->result = AUDCLNT_E_NOT_INITIALIZED; return STATUS_SUCCESS; }
     if (p->padding) {
         if (ios_stream_is_live(s)) {
-            uint64_t pad = atomic_load(&s->write_pos) - atomic_load(&s->play_pos);
-            *p->padding = (UINT32)(pad > s->buffer_frames ? s->buffer_frames : pad);
+            if (ios_audio_clock_guard_on()) {
+                uint64_t wr = atomic_load(&s->write_pos), play = atomic_load(&s->play_pos);
+                *p->padding = (UINT32)ios_padding_frames(wr, play, s->buffer_frames);
+            } else {
+                uint64_t pad = atomic_load(&s->write_pos) - atomic_load(&s->play_pos);
+                *p->padding = (UINT32)(pad > s->buffer_frames ? s->buffer_frames : pad);
+            }
         } else {
             *p->padding = 0; /* null-mode: always hungry */
         }
@@ -2098,10 +2143,24 @@ static NTSTATUS ios_get_position(void *args) {
      * RT callback actually consumed — the true hardware clock. Null-mode
      * fallback: wall-clock synthesis as before. */
     if (p->pos) {
-        if (ios_stream_is_live(s))
-            *p->pos = atomic_load(&s->play_pos);
-        else
-            *p->pos = elapsed_frames(s);
+        uint64_t cand = ios_stream_is_live(s)
+                      ? atomic_load(&s->play_pos)
+                      : elapsed_frames(s);
+        if (ios_audio_clock_guard_on()) {
+            uint64_t prev = atomic_load_explicit(&s->pos_reported, memory_order_relaxed);
+            uint32_t back = 0;
+            uint64_t held = ios_clock_hold(cand, prev, &back);
+            if (back) {
+                atomic_fetch_add_explicit(&s->pos_backs, 1, memory_order_relaxed);
+                uint32_t cur = atomic_load_explicit(&s->pos_back_max, memory_order_relaxed);
+                while (back > cur && !atomic_compare_exchange_weak_explicit(
+                           &s->pos_back_max, &cur, back, memory_order_relaxed, memory_order_relaxed)) {}
+            }
+            atomic_store_explicit(&s->pos_reported, held, memory_order_relaxed);
+            *p->pos = held;
+        } else {
+            *p->pos = cand;
+        }
     }
     if (p->qpctime) *p->qpctime = mach_to_ns(mach_absolute_time()) / 100; /* 100ns ticks */
     p->result = S_OK;

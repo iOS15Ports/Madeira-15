@@ -29462,6 +29462,9 @@ void ios_ea_reap_exited_thread( TEB *current )
     }
     if (!owned)
     {
+        static unsigned int not_owned_logs;
+        if (not_owned_logs++ < 8)
+            dprintf( 2, "[ea-thread-reap] caller teb=%p not owned by current pthread; no reap\n", current );
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
         return;
     }
