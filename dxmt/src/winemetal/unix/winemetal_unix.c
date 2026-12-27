@@ -1393,6 +1393,38 @@ _MTLTexture_newTextureView(void *obj) {
                              levels:NSMakeRange(params->level_start, params->level_count)
                              slices:NSMakeRange(params->slice_start, params->slice_count)
                             swizzle:to_metal_swizzle(params->swizzle, params->format)];
+  if (!ret) {
+    /* fix/gpt-audit-20261227: a nil view was handed back unchecked, so draws
+     * sampled nothing with no log at all (TYPELESS linear physical texture +
+     * sRGB SRV view is the suspect shape on iOS 15.6). Log the exact request
+     * (rate-limited) and fall back to a view in the parent's physical format
+     * with clamped level/slice ranges: wrong gamma beats invisible. */
+    static unsigned view_nil_n;
+    unsigned vn = __atomic_fetch_add(&view_nil_n, 1, __ATOMIC_RELAXED);
+    if (vn < 12 || (vn & 0xff) == 0)
+      fprintf(stderr, "[tex-view-nil] #%u parent_fmt=%lu req_fmt=%u type=%u levels=%u+%u (parent %lu) slices=%u+%u (parent %lu)\n",
+              vn, (unsigned long)[texture pixelFormat], (unsigned)params->format,
+              (unsigned)params->texture_type, params->level_start, params->level_count,
+              (unsigned long)[texture mipmapLevelCount], params->slice_start,
+              params->slice_count, (unsigned long)[texture arrayLength]);
+    NSUInteger plevels = [texture mipmapLevelCount];
+    NSUInteger pslices = [texture arrayLength];
+    NSUInteger l0 = params->level_start < plevels ? params->level_start : (plevels ? plevels - 1 : 0);
+    NSUInteger lc = params->level_count;
+    if (l0 + lc > plevels) lc = plevels - l0;
+    if (!lc) lc = 1;
+    NSUInteger s0 = params->slice_start < pslices ? params->slice_start : (pslices ? pslices - 1 : 0);
+    NSUInteger sc = params->slice_count;
+    if (s0 + sc > pslices) sc = pslices - s0;
+    if (!sc) sc = 1;
+    ret = [texture newTextureViewWithPixelFormat:[texture pixelFormat]
+                                     textureType:(MTLTextureType)params->texture_type
+                                          levels:NSMakeRange(l0, lc)
+                                          slices:NSMakeRange(s0, sc)
+                                         swizzle:to_metal_swizzle(params->swizzle, params->format)];
+    if (!ret && (vn < 12 || (vn & 0xff) == 0))
+      fprintf(stderr, "[tex-view-nil] #%u physical-format fallback also nil\n", vn);
+  }
   params->ret = (obj_handle_t)ret;
   params->gpu_resource_id = madeira_gpu_resource_id(ret);
   return STATUS_SUCCESS;
