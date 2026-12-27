@@ -4866,6 +4866,17 @@ public:
         }
       }
       if (is_nv12) {
+        static std::atomic<uint32_t> s_nv12_upd_log{0};
+        if (s_nv12_upd_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+          const uint8_t *yb = (const uint8_t *)pSrcData;
+          const uint8_t *uvb = yb + (size_t)SrcRowPitch * cmd.DstSize.height;
+          WARN("[nv12-upd] cpu dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
+               " pitch=", SrcRowPitch, " depthPitch=", SrcDepthPitch,
+               " effBpr=", cmd.EffectiveBytesPerRow, " effRows=", cmd.EffectiveRows,
+               " uv=", uv_w, "x", uv_h, " uvbpr=", uv_bpr,
+               " y0=", (unsigned)yb[0], ",", (unsigned)yb[1],
+               " uv0=", (unsigned)uvb[0], ",", (unsigned)uvb[1]);
+        }
         auto uv_base_offset = offset + bytes_per_depth_slice * cmd.DstSize.depth;
         const char *uv_src = ((const char *)pSrcData) + (size_t)SrcRowPitch * cmd.DstSize.height;
         if (uv_bpr == SrcRowPitch) {
@@ -4985,6 +4996,11 @@ public:
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) {
+          static std::atomic<uint32_t> s_nv12_buf_log{0};
+          if (s_nv12_buf_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+            WARN("[nv12-upd] buf dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
+                 " dstH=", cmd.Dst.Height, " pitch=", SrcRowPitch, " depthPitch=", SrcDepthPitch);
+          }
           auto texture_uv =
               enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
           auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();

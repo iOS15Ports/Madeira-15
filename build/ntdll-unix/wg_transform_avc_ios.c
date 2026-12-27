@@ -681,6 +681,50 @@ static NTSTATUS avc_video_read( struct avc_transform *t, struct wg_sample *sampl
         return STATUS_SUCCESS;
     }
 
+    static unsigned s_px_log = 0;
+    if (__sync_fetch_and_add( &s_px_log, 1 ) < 8)
+    {
+        UINT32 sy, sx, y_min = 255, y_max = 0, u_min = 255, u_max = 0, v_min = 255, v_max = 0;
+        UINT64 y_sum = 0, u_sum = 0, v_sum = 0, y_n = 0, uv_n = 0;
+        UINT32 step_y = planes.height > 16 ? planes.height / 16 : 1;
+        UINT32 step_x = planes.width > 16 ? planes.width / 16 : 1;
+        UINT32 uvh = (planes.height + 1) / 2, uvw = (planes.width + 1) / 2;
+        UINT32 step_uy = uvh > 8 ? uvh / 8 : 1;
+        UINT32 step_ux = uvw > 8 ? uvw / 8 : 1;
+        for (sy = 0; sy < planes.height; sy += step_y)
+        {
+            const BYTE *row = planes.y + (size_t)sy * planes.y_stride;
+            for (sx = 0; sx < planes.width; sx += step_x)
+            {
+                UINT32 val = row[sx];
+                if (val < y_min) y_min = val;
+                if (val > y_max) y_max = val;
+                y_sum += val;
+                y_n++;
+            }
+        }
+        for (sy = 0; sy < uvh; sy += step_uy)
+        {
+            const BYTE *row = planes.uv + (size_t)sy * planes.uv_stride;
+            for (sx = 0; sx < uvw; sx += step_ux)
+            {
+                UINT32 u = row[2 * sx], v = row[2 * sx + 1];
+                if (u < u_min) u_min = u;
+                if (u > u_max) u_max = u;
+                if (v < v_min) v_min = v;
+                if (v > v_max) v_max = v;
+                u_sum += u;
+                v_sum += v;
+                uv_n++;
+            }
+        }
+        AVC_LOG( "h264: [wg-avc-px] #%llu %ux%u (planes %ux%u full=%d) pix=%d stride=%d/%u max=%u need=%u ys=%u uvs=%u Y=%u/%u/%u U=%u/%u/%u V=%u/%u/%u transform %p\n",
+                 (unsigned long long)t->pictures, width, height, planes.width, planes.height, planes.full_range,
+                 pix, sample->stride, stride, (UINT)sample->max_size, need, planes.y_stride, planes.uv_stride,
+                 y_min, y_n ? (UINT32)(y_sum / y_n) : 0, y_max,
+                 u_min, uv_n ? (UINT32)(u_sum / uv_n) : 0, u_max,
+                 v_min, uv_n ? (UINT32)(v_sum / uv_n) : 0, v_max, t );
+    }
     avc_write_picture( &planes, pix, data, stride, width, height );
     t->vb->unmap( pic->frame );
     t->vb->release( pic->frame );
