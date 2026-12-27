@@ -1928,6 +1928,20 @@ static NTSTATUS update_attr_list( PS_ATTRIBUTE_LIST *attr, HANDLE thread, const 
             GROUP_AFFINITY *aff = attr->Attributes[i].ValuePtr, converted;
             if (get_wow_teb( teb ) && ios_wow_affinity32( &attr->Attributes[i], &converted )) aff = &converted;
             status = NtSetInformationThread( thread, ThreadGroupInformation, aff, sizeof(*aff) );
+#ifdef WINE_IOS
+            if (status)
+            {
+                static unsigned int aff_logs;
+                if (aff_logs++ < 8 && aff)
+                    dprintf( 2, "[thr-aff] ignoring failed ThreadGroupInformation status=0x%x "
+                             "size=%lu mask=0x%llx group=%u res=%u/%u/%u sys=0x%llx (keeping thread alive)\n",
+                             (unsigned)status, (unsigned long)attr->Attributes[i].Size,
+                             (unsigned long long)aff->Mask, (unsigned)aff->Group,
+                             (unsigned)aff->Reserved[0], (unsigned)aff->Reserved[1], (unsigned)aff->Reserved[2],
+                             (unsigned long long)get_system_affinity_mask() );
+                status = STATUS_SUCCESS;
+            }
+#endif
             if (status) break;
         }
     }
