@@ -57,10 +57,10 @@ index 0ced34619..74cf1c490 100644
  // cross-process path syscall.c:1610 passes entry->addr, the sender's host address in OUR window.
 +// Backported from FEX-Emu/FEX 74270a77 (PR #6220): lock the JIT context while holding ThreadCreationMutex.
 +static inline void LockJITContextForNotify(TLS Tls) {
-+  if (Tls.ThreadStateIfInitialised()) LockJITContext(Tls, NeedStateSave::False);
++  if (Tls.ThreadStateIfInitialised()) Context::LockJITContext(Tls, Context::NeedStateSave::False);
 +}
 +static inline void UnlockJITContextForNotify(TLS Tls) {
-+  if (Tls.ThreadStateIfInitialised()) UnlockJITContext(Tls);
++  if (Tls.ThreadStateIfInitialised()) Context::UnlockJITContext(Tls);
 +}
 +
  void BTCpuFlushInstructionCache2(const void* Address, SIZE_T Size) {
