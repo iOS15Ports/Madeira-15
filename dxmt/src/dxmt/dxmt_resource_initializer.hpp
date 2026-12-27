@@ -172,6 +172,13 @@ void bc_to_astc_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32
                       uint32_t height, int kind);
 /* env.MADEIRA_DXMT_BC_ASTC = 1 (default 0): opt-in switch. */
 bool bc_astc_requested();
+/* fix/gpt-audit-20261227: BC formats with no decoder (BC6H) must never upload
+ * raw blocks into the remapped physical texture, on ANY path. Creation-time
+ * uploads already synthesise this deterministic fill; the streamed
+ * UpdateSubresource path shares it now. */
+bool bc_is_unsupported_src(enum WMTPixelFormat f);
+uint32_t bc_fill_texel_size(enum WMTPixelFormat f);
+void bc_fill_pattern(enum WMTPixelFormat f, uint8_t *dst, uint32_t w, uint32_t h, uint32_t level);
 /* ml1256: decode AND 2x2 box-filter in one pass -- each 4x4 block becomes 2x2
  * texels of a tightly packed (width/2) x (height/2) image. width and height
  * must be multiples of 4. Rounding matches the lost-level refill filter:

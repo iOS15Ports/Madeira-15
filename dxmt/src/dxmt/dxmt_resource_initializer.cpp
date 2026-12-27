@@ -82,7 +82,7 @@ ResourceInitializer::~ResourceInitializer() {
   free(cpu_command_heap);
 }
 
-static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f);   /* ml1251: defined below */
+uint32_t bc_fill_texel_size(enum WMTPixelFormat f);   /* ml1251: defined below */
 
 uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
@@ -444,7 +444,7 @@ void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, ui
  * what does one physical texel cost. Mirrors remap_unsupported_bc() in
  * winemetal_unix.c -- BC4->R8, BC5->RG8, BC7->RGBA8, BC6H->RGBA16F. BC1/BC3
  * also remap to RGBA8 but they DO decode, so they never reach here. */
-static inline bool bc_is_unsupported_src(enum WMTPixelFormat f) {
+bool bc_is_unsupported_src(enum WMTPixelFormat f) {
   /* Test the SOURCE format: texture->pixelFormat() is still the BC format here
    * (remap_unsupported_bc runs later, when the MTLTexture is created), which is
    * exactly why bc_decode_kind can match on BC1/BC3 at all. */
@@ -458,7 +458,7 @@ static inline bool bc_is_unsupported_src(enum WMTPixelFormat f) {
 
 /* Physical texel size AFTER remap_unsupported_bc: BC4->R8, BC5->RG8,
  * BC6H->RGBA16F, BC7/BC2->RGBA8. */
-static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
+uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
   switch (f) {
   case WMTPixelFormatBC4_RUnorm:  case WMTPixelFormatBC4_RSnorm:    return 1;
   case WMTPixelFormatBC5_RGUnorm: case WMTPixelFormatBC5_RGSnorm:   return 2;
@@ -469,7 +469,7 @@ static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
 
 /* Deterministic, obviously-synthetic, and different per format so the screen
  * names the culprit. Varies slightly per mip so mip selection is visible too. */
-static void bc_fill_pattern(enum WMTPixelFormat f, uint8_t *dst, uint32_t w, uint32_t h, uint32_t level) {
+void bc_fill_pattern(enum WMTPixelFormat f, uint8_t *dst, uint32_t w, uint32_t h, uint32_t level) {
   const uint32_t cell = 16u >> (level > 3 ? 3 : level);
   for (uint32_t y = 0; y < h; y++) {
     for (uint32_t x = 0; x < w; x++) {

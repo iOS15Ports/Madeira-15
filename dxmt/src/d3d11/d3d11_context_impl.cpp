@@ -4776,6 +4776,38 @@ public:
       const int bc_kind = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)
                               ? bc_decode_kind(cmd.DstFormat.PixelFormat)
                               : 0;
+      /* fix/gpt-audit-20261227: BC6H has no decoder (bc_kind == 0), so the
+       * decode below never fired and raw BC blocks were staged into the
+       * remapped RGBA16Float texture (pitch guard then dropped them, leaving
+       * zero/fill). Creation-time uploads synthesise a deterministic fill for
+       * exactly this case; do the same on the streamed path. Never upload
+       * raw blocks for a format we cannot decode. */
+      if (!bc_kind && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC) &&
+          bc_is_unsupported_src(cmd.DstFormat.PixelFormat) && cmd.DstSize.depth == 1 &&
+          !device->GetMTLDevice().supportsBCTextureCompression() &&
+          cmd.DstSize.width && cmd.DstSize.height) {
+        const uint32_t fill_texel = bc_fill_texel_size(cmd.DstFormat.PixelFormat);
+        const size_t fill_pitch = (size_t)cmd.DstSize.width * fill_texel;
+        const size_t fill_slice = fill_pitch * cmd.DstSize.height;
+        bc_decoded.reset(new (std::nothrow) uint8_t[fill_slice]);
+        if (!bc_decoded) {
+          g_bc_stream_fail.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        bc_fill_pattern(cmd.DstFormat.PixelFormat, bc_decoded.get(),
+                        cmd.DstSize.width, cmd.DstSize.height, cmd.Dst.MipLevel);
+        pSrcData = bc_decoded.get();
+        SrcRowPitch = (UINT)fill_pitch;
+        SrcDepthPitch = (UINT)fill_slice;
+        cmd.EffectiveBytesPerRow = (uint32_t)fill_pitch;
+        cmd.EffectiveRows = cmd.DstSize.height;
+        static std::atomic<unsigned> bc_fill_stream_n{0};
+        unsigned fn = bc_fill_stream_n.fetch_add(1, std::memory_order_relaxed);
+        if (fn < 6 || (fn & 0xff) == 0)
+          ERR("[bc-fill] streamed unsupported BC fmt=", (unsigned)cmd.DstFormat.PixelFormat,
+              " ", cmd.DstSize.width, "x", cmd.DstSize.height,
+              " level=", cmd.Dst.MipLevel, " -> deterministic fill, raw upload suppressed (#", fn, ")");
+      }
       if (bc_kind && cmd.DstSize.depth == 1 &&
           !device->GetMTLDevice().supportsBCTextureCompression() &&
           cmd.DstSize.width && cmd.DstSize.height) {
