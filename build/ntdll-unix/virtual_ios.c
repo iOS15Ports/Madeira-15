@@ -29777,7 +29777,7 @@ static SIZE_T ios_thread_stack_floor(void)
 static int ios_wow_stack_asked(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv( "MADEIRA_WOW_STACK_ASKED" ); on = e && e[0] == '1'; }
+    if (on < 0) { const char *e = getenv( "MADEIRA_WOW_STACK_ASKED" ); on = !(e && e[0] == '0'); }
     return on;
 }
 

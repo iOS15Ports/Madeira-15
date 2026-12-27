@@ -2179,6 +2179,22 @@ void abort_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+#ifdef WINE_IOS
+    /* Reap exited threads on cross-thread TerminateThread / abort paths too:
+     * OpenMP (VCOMP140.DLL) terminates worker threads via NtTerminateThread
+     * (self=0), which exits here instead of exit_thread(). Without reaping,
+     * every killed thread leaks its TEB, kernel stack, 64-bit stack, and
+     * 32-bit stack, exhausting the shared task VA map. */
+    {
+        TEB *teb = NtCurrentTeb();
+        const char *checked = getenv( "MADEIRA_THREAD_REAP_CHECKED" );
+        if (teb && !(checked && checked[0] == '0'))
+        {
+            extern void ios_ea_reap_exited_thread( TEB *current );
+            ios_ea_reap_exited_thread( teb );
+        }
+    }
+#endif
     pthread_exit_wrapper( status );
 }
 
