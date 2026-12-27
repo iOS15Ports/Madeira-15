@@ -45,6 +45,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <sys/sysctl.h>
+#include "ios_store_decode.h"   /* Backport gen-store-1: generic AArch64 store decoder (MADEIRA_GEN_STORE=1) */
 
 /* iOS-Madeira ml674: XZR/WZR AS A STORE SOURCE MUST READ ZERO.
  *
@@ -6164,6 +6165,52 @@ static void *ios_mach_exception_thread( void *arg )
                                 dprintf( STDERR_FILENO, "[mach-casp] insn=%08x pc=%llx addr=%llx rw=%llx\n",
                                          insn, (unsigned long long)fault_pc,
                                          (unsigned long long)base, (unsigned long long)casp_rw );
+                        }
+                    }
+                    /* Backport gen-store-1: fallback generic AArch64 store decoder before
+                     * giving up with [store-undecoded]. Opt-in via MADEIRA_GEN_STORE=1. */
+                    if (!emulated && !anon_cas_handoff && !watch_hit)
+                    {
+                        static int gs_on = -1;
+                        if (gs_on < 0)
+                        {
+                            const char *ge = getenv( "MADEIRA_GEN_STORE" );
+                            gs_on = (ge && ge[0] == '1' && !ge[1]) ? 1 : 0;
+                            dprintf( STDERR_FILENO, "[gen-store] rev=gen-store-1 %s\n",
+                                     gs_on ? "on (MADEIRA_GEN_STORE=1)" : "off" );
+                        }
+                        if (gs_on)
+                        {
+                            struct ios_gen_store gs;
+                            uint64_t gx[32];
+                            unsigned char gv[32][16];
+                            int gi;
+                            for (gi = 0; gi < 29; gi++) gx[gi] = state.__x[gi];
+                            gx[29] = state.__fp; gx[30] = state.__lr; gx[31] = state.__sp;
+                            memset( gv, 0, sizeof(gv) );
+                            if (have_neon) memcpy( gv, neon_state.__v, sizeof(gv) );
+                            const int gs_simd = (insn & 0x04000000u) || (insn & 0x3f000000u) == 0x0c000000u ||
+                                                (insn & 0x3f000000u) == 0x0d000000u;
+                            if ((have_neon || !gs_simd) &&
+                                ios_gen_store_decode( insn, gx, (const unsigned char (*)[16])gv, &gs ) &&
+                                fault_addr >= gs.ea && fault_addr - gs.ea < gs.size &&
+                                ios_alias_write( (uintptr_t)gs.ea, gs.data, gs.size, &alias_fault, honor_guest_prot ))
+                            {
+                                static int gs_n;
+                                if (gs.wb)
+                                {
+                                    if (gs.rn == 31) state.__sp = gs.base_new;
+                                    else if (gs.rn == 30) state.__lr = gs.base_new;
+                                    else if (gs.rn == 29) state.__fp = gs.base_new;
+                                    else state.__x[gs.rn] = gs.base_new;
+                                }
+                                emulated = 1;
+                                if (gs_n++ < 16)
+                                    dprintf( STDERR_FILENO,
+                                             "[gen-store] rev=gen-store-1 #%d insn=0x%08x kind=%s ea=0x%llx size=%u wb=%d pc=0x%llx\n",
+                                             gs_n, insn, gs.kind, (unsigned long long)gs.ea, gs.size, gs.wb,
+                                             (unsigned long long)fault_pc );
+                            }
                         }
                     }
                     if (!emulated && alias_fault && honor_guest_prot)
