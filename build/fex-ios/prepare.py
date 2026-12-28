@@ -40,6 +40,9 @@ def main(root):
     if NEW.splitlines()[1] in text:
         print("FEX low-RIP guard already patched")
         return 0
+    if "[low-rip-fault] ml1160 checked guest decode" in text:
+        print("FEX low-RIP guard already handled upstream (ml1160)")
+        return 0
     if text.count(OLD) != 1:
         raise SystemExit("FEX low-RIP guard pattern changed; review Core.cpp")
     path.write_text(text.replace(OLD, NEW), encoding="utf-8")
