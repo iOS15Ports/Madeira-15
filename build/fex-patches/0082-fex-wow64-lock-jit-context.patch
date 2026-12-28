@@ -1,8 +1,8 @@
 diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
-index 0ced34619..74cf1c490 100644
+index e1314730d..fb5b61cd8 100644
 --- a/Source/Windows/WOW64/Module.cpp
 +++ b/Source/Windows/WOW64/Module.cpp
-@@ -766,28 +766,37 @@ void FlushCpuAreaForExit(TLS TLS) {
+@@ -933,28 +933,37 @@ void FlushCpuAreaForExit(TLS TLS) {
  }
  #endif
  
@@ -51,7 +51,7 @@ index 0ced34619..74cf1c490 100644
    }
  }
  
-@@ -1989,28 +1998,53 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
+@@ -2438,21 +2447,44 @@ NTSTATUS BTCpuResetToConsistentState(EXCEPTION_POINTERS* Ptrs) {
  
  // HOST: wine/dlls/wow64/virtual.c:279 retarget_ptr() after get_ptr() (which is guest_ptr32);
  // cross-process path syscall.c:1610 passes entry->addr, the sender's host address in OUR window.
@@ -102,8 +102,9 @@ index 0ced34619..74cf1c490 100644
  }
  
  // HOST: wine/dlls/wow64/virtual.c:158/198 `addr = guest_ptr32_in( base, *addr32 )` before the call
- // and the value NtAllocateVirtualMemory(Ex) returned after it; the guest only sees it again through
- // put_addr_in() at :177/:221. Cross-process: syscall.c:1593, entry->addr, the target's host address.
+@@ -2475,7 +2507,9 @@ static bool SkipReserveOnly() {
+ }
+ 
  void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
 +  TLS Tls = GetTLS();
    if (!After) {
@@ -111,7 +112,7 @@ index 0ced34619..74cf1c490 100644
      ThreadCreationMutex.lock();
    } else {
      // MEM_RESET(_UNDO) ignores the passed permissions
-@@ -2018,30 +2052,37 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
+@@ -2484,30 +2518,37 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
        InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
      }
      ThreadCreationMutex.unlock();
@@ -149,7 +150,7 @@ index 0ced34619..74cf1c490 100644
    }
  }
  
-@@ -2050,14 +2091,21 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
+@@ -2516,14 +2557,21 @@ void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL Afte
  // the view was actually mapped at - the guest value is only written back by put_addr_in() at
  // :498/:538. Same value init_image_mapping() is given one line earlier.
  NTSTATUS BTCpuNotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Size, ULONG AllocType, ULONG Prot) {
@@ -173,7 +174,7 @@ index 0ced34619..74cf1c490 100644
      ThreadCreationMutex.lock();
      auto [Start, Size] = InvalidationTracker->InvalidateContainingSection(reinterpret_cast<uint64_t>(Address), true);
      if (Size) {
-@@ -2065,6 +2113,7 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
+@@ -2531,6 +2579,7 @@ void BTCpuNotifyUnmapViewOfSection(void* Address, BOOL After, ULONG Status) {
      }
    } else {
      ThreadCreationMutex.unlock();
@@ -181,7 +182,7 @@ index 0ced34619..74cf1c490 100644
    }
  }
  
-@@ -2101,8 +2150,13 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
+@@ -2567,8 +2616,13 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After,
  // Wine tree never calls it: NtSetInformationProcess(ProcessExecuteFlags) is forwarded straight
  // through at wine/dlls/wow64/process.c:962 with no BTCpu notification.
  void BTCpuNotifyProcessExecuteFlagsChange(ULONG Flags) {
