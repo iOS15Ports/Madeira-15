@@ -187,6 +187,8 @@ OPENGL_PATCH="$REPO_ROOT/patches/wine-opengl-winios.patch"
 if [ "${MADEIRA_WINE_OPENGL_PATCH:-1}" != 0 ]; then
     if git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH" >/dev/null 2>&1; then
         echo "  [gl-wow64-patch] wine-opengl-winios.patch already in the wine tree"
+    elif grep -q 'ios_wow_host_ptr' "$WINE_SRC/dlls/opengl32/unix_thunks.c" 2>/dev/null && grep -q 'log_wow64_persistent_map' "$WINE_SRC/dlls/opengl32/unix_wgl.c" 2>/dev/null; then
+        echo "  [gl-wow64-patch] wine pin already absorbed ios_wow_host_ptr/winios-gl (Madeira-15.6, as in tools/ci/build-all.sh)"
     elif git -C "$WINE_SRC" apply --check "$OPENGL_PATCH"; then
         git -C "$WINE_SRC" apply "$OPENGL_PATCH"
         echo "  [gl-wow64-patch] applied wine-opengl-winios.patch to the wine tree"
