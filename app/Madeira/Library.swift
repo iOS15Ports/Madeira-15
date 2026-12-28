@@ -2051,6 +2051,7 @@ final class LibraryModel: ObservableObject {
     /// wineserver are gone, but a Dock start leaves a Desktop session running.
     func abortSession(_ reason: String) {
         guard current != nil else { return }
+        winios_close_desktop()
         finish()
         error = reason
     }
