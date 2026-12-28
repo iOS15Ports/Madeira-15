@@ -287,6 +287,8 @@ stage_native() {
     step "wine：应用 iOS 32 位 OpenGL 补丁"
     if git -C wine apply --reverse --check ../patches/wine-opengl-winios.patch 2>/dev/null; then
       echo "  已在（工作树已带该补丁）"
+    elif grep -q 'ios_wow_host_ptr' wine/dlls/opengl32/unix_thunks.c 2>/dev/null && grep -q 'log_wow64_persistent_map' wine/dlls/opengl32/unix_wgl.c 2>/dev/null; then
+      echo "  已在（当前 wine 引脚已吸收 ios_wow_host_ptr/winios-gl）"
     elif git -C wine apply --check ../patches/wine-opengl-winios.patch 2>/dev/null; then
       git -C wine apply ../patches/wine-opengl-winios.patch
       echo "  已应用"
