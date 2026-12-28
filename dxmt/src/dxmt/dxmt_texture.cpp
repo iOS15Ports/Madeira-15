@@ -258,7 +258,16 @@ Texture::import(mach_port_t mach_port) {
     if (info.options & WMTResourceHazardTrackingModeUntracked)
       flags.set(TextureAllocationFlag::NoTracking);
     flags.set(TextureAllocationFlag::Shared);
-    return new TextureAllocation(this, std::move(texture), info, flags);
+    auto *ta = new TextureAllocation(this, std::move(texture), info, flags);
+    if (is_nv12_) {
+      WMTTextureInfo plane1_info = info;
+      plane1_info.pixel_format = WMTPixelFormatRG8Unorm;
+      plane1_info.width = std::max(1u, info.width >> 1);
+      plane1_info.height = std::max(1u, info.height >> 1);
+      plane1_info.mach_port = 0;
+      ta->plane1_ = device_.newTexture(plane1_info);
+    }
+    return ta;
   }
   assert(texture && "failed to import shared texture");
   return nullptr;

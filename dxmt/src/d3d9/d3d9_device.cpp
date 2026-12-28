@@ -1865,11 +1865,14 @@ MTLD3D9Device::QueryInterface(REFIID riid, void **ppvObject) {
   // ANGLE's libEGL asserts on a bare `((HRESULT)(result)) >= 0` with no output
   // of its own (Display.cpp:514, Don't Starve on iPadOS 15.6), so a refused
   // interface is invisible unless it is said here.
-  if (riid == __uuidof(IDirect3DDevice9Ex))
-    Logger::warn("d3d9: QueryInterface(IDirect3DDevice9Ex) refused -- this device "
-                 "was created through plain IDirect3D9, not IDirect3D9Ex");
-  else
-    Logger::warn("d3d9: QueryInterface refused an interface this device does not expose");
+  static std::atomic<uint32_t> s_qi_refused{0};
+  if (s_qi_refused.fetch_add(1, std::memory_order_relaxed) < 8) {
+    if (riid == __uuidof(IDirect3DDevice9Ex))
+      Logger::warn("d3d9: QueryInterface(IDirect3DDevice9Ex) refused -- this device "
+                   "was created through plain IDirect3D9, not IDirect3D9Ex");
+    else
+      Logger::warn("d3d9: QueryInterface refused an interface this device does not expose");
+  }
   return E_NOINTERFACE;
 }
 
