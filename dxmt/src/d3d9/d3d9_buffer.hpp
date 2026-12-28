@@ -124,6 +124,8 @@ private:
   // See MTLD3D9VertexBuffer::m_dirty and ::m_writeLocked.
   bool m_dirty = false;
   bool m_writeLocked = false;
+  // False until refreshWholeMirror has populated the create-time allocation once.
+  bool m_everRefreshed = false;
   // Lock hands out the allocation draws read, not the mirror
   // (d3d9_buffer_map.hpp, direct mapping): a DEFAULT + DYNAMIC buffer in a
   // 64-bit guest. There is then no mirror and nothing to refresh.
@@ -240,6 +242,8 @@ private:
   // longer matches it; WHICH bytes differ is deliberately not tracked, because
   // the application does not truthfully say (d3d9_buffer_map.hpp).
   bool m_dirty = false;
+  // False until refreshWholeMirror has populated the create-time allocation once.
+  bool m_everRefreshed = false;
   // A write lock that is still outstanding. An application may hold a buffer
   // mapped across many draws and write each region just before the draw that
   // reads it, without ever re-locking, so the lock is the only announcement we
