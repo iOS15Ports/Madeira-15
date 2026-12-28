@@ -34,6 +34,10 @@ inputs:
   prerelease:
     description: prerelease
     required: true
+  publish:
+    description: publish Release (false = PR/opt 验证构建，只上传 artifact)
+    required: false
+    default: 'true'
   github_token:
     description: github_token
     required: true
@@ -226,7 +230,7 @@ runs:
         if-no-files-found: ignore
 
     - name: Delete the old release for this channel
-      if: inputs.app_only != 'true'
+      if: inputs.app_only != 'true' && inputs.publish == 'true'
       uses: cb80/delrel@latest
       with:
         tag: ${{ inputs.tag }}
@@ -234,7 +238,7 @@ runs:
       continue-on-error: true
 
     - name: Publish nightly pre-release
-      if: inputs.app_only != 'true'
+      if: inputs.app_only != 'true' && inputs.publish == 'true'
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ inputs.tag }}
