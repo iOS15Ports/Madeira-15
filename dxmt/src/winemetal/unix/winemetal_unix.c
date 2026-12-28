@@ -1382,6 +1382,20 @@ _MTLTexture_newTextureView(void *obj) {
     struct rm_ret_handle_u64 r;
     if (wmtr_call(RM_OP_NEW_TEXTURE_VIEW, &a, sizeof a, &r, sizeof r, 0) == RM_OK) {
       params->ret = r.handle; params->gpu_resource_id = r.value;
+      if (!r.handle) {
+        /* fix/dxmt-empty-desktop: the local path logs and falls back when
+         * newTextureView returns nil; the remote path handed the null view
+         * back silently, so draws sampled nothing with no log at all. The
+         * host owns the parent texture, so no local fallback is possible
+         * here -- at least name the exact request (rate-limited). */
+        static unsigned rm_view_nil_n;
+        unsigned vn = __atomic_fetch_add(&rm_view_nil_n, 1, __ATOMIC_RELAXED);
+        if (vn < 12 || (vn & 0xff) == 0)
+          fprintf(stderr, "[tex-view-nil] remote #%u req_fmt=%u type=%u levels=%u+%u slices=%u+%u\n",
+                  vn, (unsigned)params->format, (unsigned)params->texture_type,
+                  params->level_start, params->level_count,
+                  params->slice_start, params->slice_count);
+      }
     } else { params->ret = 0; params->gpu_resource_id = 0; }
     return STATUS_SUCCESS;
   }
