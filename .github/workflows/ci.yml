@@ -72,13 +72,14 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/port/ios15.6) echo "分支正确（正式通道）: $GITHUB_REF" ;;
             refs/heads/dev) echo "分支正确（测试通道）: $GITHUB_REF" ;;
-            *) echo "::error::CI 只允许在 port/ios15.6 或 dev 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
+            refs/heads/exp/*) echo "分支正确（实验分支）: $GITHUB_REF" ;;
+            *) echo "::error::CI 只允许在 port/ios15.6、dev 或 exp/* 分支运行（当前 $GITHUB_REF），不要拿原版分支跑构建"; exit 1 ;;
           esac
 
       - name: Release channel
         id: channel
         run: |
-          if [ "$GITHUB_REF" = "refs/heads/dev" ]; then
+          if [ "$GITHUB_REF" = "refs/heads/dev" ] || [[ "$GITHUB_REF" == refs/heads/exp/* ]]; then
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "title=Madeira iOS 15.6 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
