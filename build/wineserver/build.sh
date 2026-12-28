@@ -97,7 +97,15 @@ PATCHED_FILES=(
     # lost) that every rebuild silently preserved — the #79 TCP-table
     # forensics were reading three-week-old mystery code. The submodule
     # copy adds the [srv-conn]/[tcp-state]/[tcp-enum] probes.
-    "sock:$WINE_SRC/server/sock.c:sock.o"
+    # [sock-census] (upstream, log only): sock_census_ios.c #includes the
+    # submodule's sock.c unchanged and appends one read-only helper.
+    "sock:sock_census_ios.c:sock.o"
+    # [pipe-census] / [stored-acl] (upstream): build these from the wine pin
+    # instead of reusing the base archive's copies.
+    "named_pipe:$WINE_SRC/server/named_pipe.c:named_pipe.o"
+    "completion:$WINE_SRC/server/completion.c:completion.o"
+    "file:$WINE_SRC/server/file.c:file.o"
+    "change:$WINE_SRC/server/change.c:change.o"
     # ml2101: the opt-in HID controller (MADEIRA_PAD_MODE = hid) and Wine's
     # hidparse.sys parser it builds its preparsed data with. New objects, not
     # replacements: both lists, as for every entry here.
@@ -106,33 +114,43 @@ PATCHED_FILES=(
     "storage_device_ios:storage_device_ios.c:storage_device_ios.o"
 )
 
-# Reuse a cached app archive when available; otherwise compile the unchanged
-# Wine server sources listed by Makefile.in with this script's iOS flags.
+# ml-er1 (upstream): the base archive is reused only while it was built from
+# this wine tree: its stamp hashes wine/VERSION, the server sources/headers
+# and the protocol header. A missing/different stamp (e.g. after this Wine
+# update) rebuilds the base from source. The app's copy is never used as a
+# base: nothing records which wine tree it came from. (Madeira-15.6 keeps the
+# BUILD_FAILURES accounting around it.)
 BUILD_FAILURES=0
+BASE_STAMP_FILE="$OBJ_DIR/libwineserver.base-stamp"
+BASE_STAMP=$(cat "$WINE_SRC/VERSION" "$WINE_SRC"/server/*.c "$WINE_SRC"/server/*.h \
+    "$WINE_SRC/server/Makefile.in" "$WINE_SRC/include/wine/server_protocol.h" \
+    "$BUILD_DIR/config_ios.h" "$BUILD_DIR/build.sh" | shasum -a 256 | cut -c1-64)
+if [ -f "$OBJ_DIR/libwineserver.a" ] && [ "$(cat "$BASE_STAMP_FILE" 2>/dev/null)" != "$BASE_STAMP" ]; then
+    echo "=== wineserver base archive is not from this wine tree: rebuilding it ==="
+    rm -f "$OBJ_DIR/libwineserver.a"
+fi
 if [ ! -f "$OBJ_DIR/libwineserver.a" ]; then
-    if [ -f "$APP_LIB" ]; then
-        cp "$APP_LIB" "$OBJ_DIR/libwineserver.a"
-    else
-        [ "${1:-all}" = all ] || { echo "ERROR: build all sources first (run without arguments)"; exit 1; }
-        echo "=== Building wineserver base from source ==="
-        BASE_OBJECTS=()
-        while read -r file; do
-            name="${file%.c}"
-            replaced=0
-            for entry in "${PATCHED_FILES[@]}"; do
-                [ "${entry##*:}" != "$name.o" ] || replaced=1
-            done
-            [ "$replaced" = 0 ] || continue
-            if compile_one "$WINE_SRC/server/$file" "$name"; then
-                BASE_OBJECTS+=("$OBJ_DIR/$name.o")
-            else
-                BUILD_FAILURES=$((BUILD_FAILURES + 1))
-            fi
-        done < <(sed -nE 's/^[[:space:]]+([[:alnum:]_]+\.c)[[:space:]\\]*$/\1/p' "$WINE_SRC/server/Makefile.in")
-        [ "${#BASE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no Wine server sources found"; exit 1; }
-        [ "$BUILD_FAILURES" = 0 ] || { echo "Wineserver base: $BUILD_FAILURES compilation failures"; exit 1; }
-        ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
-    fi
+    rm -f "$BASE_STAMP_FILE"
+    [ "${1:-all}" = all ] || { echo "ERROR: build all sources first (run without arguments)"; exit 1; }
+    echo "=== Building wineserver base from source ==="
+    BASE_OBJECTS=()
+    while read -r file; do
+        name="${file%.c}"
+        replaced=0
+        for entry in "${PATCHED_FILES[@]}"; do
+            [ "${entry##*:}" != "$name.o" ] || replaced=1
+        done
+        [ "$replaced" = 0 ] || continue
+        if compile_one "$WINE_SRC/server/$file" "$name"; then
+            BASE_OBJECTS+=("$OBJ_DIR/$name.o")
+        else
+            BUILD_FAILURES=$((BUILD_FAILURES + 1))
+        fi
+    done < <(sed -nE 's/^[[:space:]]+([[:alnum:]_]+\.c)[[:space:]\\]*$/\1/p' "$WINE_SRC/server/Makefile.in")
+    [ "${#BASE_OBJECTS[@]}" -gt 0 ] || { echo "ERROR: no Wine server sources found"; exit 1; }
+    [ "$BUILD_FAILURES" = 0 ] || { echo "Wineserver base: $BUILD_FAILURES compilation failures"; exit 1; }
+    ar rcs "$OBJ_DIR/libwineserver.a" "${BASE_OBJECTS[@]}"
+    echo "$BASE_STAMP" > "$BASE_STAMP_FILE"
 fi
 
 echo "=== Building kill wrapper (without kill macro) ==="
@@ -201,6 +219,10 @@ REPLACEMENTS=(
     "winstation.o:winstation.o"
     "thread.o:thread.o"
     "sock.o:sock.o"
+    "named_pipe.o:named_pipe.o"   # [pipe-census]
+    "completion.o:completion.o"   # [pipe-census]
+    "file.o:file.o"               # [stored-acl]
+    "change.o:change.o"           # [stored-acl]
     "object.o:object.o"
     "async.o:async.o"
     # ml805: BOTH lists matter. PATCHED_FILES only compiles; REPLACEMENTS is what
@@ -263,6 +285,8 @@ COLLISIONS=(
     # every process hung in server_init_process() the moment a client
     # connected -- guest ntdll init is exactly when the pointer was stolen.
     user_shared_data
+    # Duplicates (also defined in ntdll-unix server_ios.c, upstream)
+    supported_machines_count supported_machines native_machine server_start_time
 )
 RENAME_ARGS=()
 for s in "${COLLISIONS[@]}"; do
