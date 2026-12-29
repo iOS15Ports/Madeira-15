@@ -6910,7 +6910,8 @@ void server_init_process_done(void)
                     const char *dock_inst = getenv( "MADEIRA_DOCK_INSTALLERS" );
                     const char *skip = getenv( "MADEIRA_SKIP_CHILD_INSTALLERS" );
                     extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
-                    int skip_this = skip && skip[0] == '1' && !skip[1] &&
+                    int skip_this = skip && skip[0] == '1' && !skip[1] && !suspend &&
+                        ios_proc_socket_index() >= 0 &&
                         !strcmp( name, "vcredist_x86.exe" ) &&
                         ios_cur_image_info()->Machine == IMAGE_FILE_MACHINE_I386;
                     dprintf( STDERR_FILENO,

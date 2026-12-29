@@ -333,7 +333,7 @@ index 1eb571e1733..3aa5aa28778 100644
 +        if (!teb32 || !ios_wow_base())
 +        {
 +            static int logged;
-+            if (!logged) { logged = 1; fprintf( stderr, "[opengl32] #58 get_teb64: teb32=%#lx wow_base=0, using host TEB\n", teb32 ); }
++            if (!__atomic_exchange_n( &logged, 1, __ATOMIC_RELAXED )) fprintf( stderr, "[opengl32] #58 get_teb64: teb32=%#lx no wow base, using host TEB\n", (unsigned long)teb32 );
 +            return NtCurrentTeb();
 +        }
 +    }
