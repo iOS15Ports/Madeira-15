@@ -4232,12 +4232,22 @@ public:
             !device->GetMTLDevice().supportsBCTextureCompression()) {
           const int bc_kind = bc_decode_kind(cmd.SrcFormat.PixelFormat);
           const void *base = staging_src->mappedImmediateMemory();
-          if (!bc_kind || !base || cmd.SrcSize.depth != 1 ||
+          /* fix/dxmt-empty-desktop: BC6H has no decoder (bc_kind == 0), so
+           * this copy used to be dropped whole and the destination kept
+           * whatever it was created with (zero/fill) -- the same blank
+           * texture the streamed UpdateTexture path already synthesises a
+           * deterministic fill for. Do the same here instead of returning:
+           * neutral-grey fill beats a silently missing texture, and the log
+           * names the format. Real BC6H decode is still the open item. */
+          const bool bc_fill = !bc_kind && bc_is_unsupported_src(cmd.SrcFormat.PixelFormat) &&
+                               !dst->astcStorage();
+          if ((!bc_kind && !bc_fill) || (!base && !bc_fill) || cmd.SrcSize.depth != 1 ||
               !cmd.SrcSize.width || !cmd.SrcSize.height) {
             g_cp_bc_stg_unsupported.fetch_add(1, std::memory_order_relaxed);
             return;
           }
-          const uint32_t tsz = bc_decode_texel_size(bc_kind);
+          const uint32_t tsz = bc_fill ? bc_fill_texel_size(cmd.SrcFormat.PixelFormat)
+                                       : bc_decode_texel_size(bc_kind);
           const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
           const size_t dec_pitch =
               astc ? (size_t)((cmd.SrcSize.width + 3) / 4) * 16 : (size_t)cmd.SrcSize.width * tsz;
@@ -4251,9 +4261,20 @@ public:
           const size_t src_off = (size_t)cmd.SrcOrigin.z * staging_src->bytesPerImage +
                                  ((size_t)cmd.SrcOrigin.y >> 2) * staging_src->bytesPerRow +
                                  ((size_t)cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
-          (astc ? bc_to_astc_image : bc_decode_image)(
-              (const uint8_t *)base + src_off, staging_src->bytesPerRow,
-              dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+          if (bc_fill) {
+            bc_fill_pattern(cmd.SrcFormat.PixelFormat, dec.get(),
+                            cmd.SrcSize.width, cmd.SrcSize.height, cmd.Dst.MipLevel);
+            static std::atomic<unsigned> bc_fill_copy_n{0};
+            unsigned fn = bc_fill_copy_n.fetch_add(1, std::memory_order_relaxed);
+            if (fn < 6 || (fn & 0xff) == 0)
+              ERR("[bc-fill] staging-copy unsupported BC fmt=", (unsigned)cmd.SrcFormat.PixelFormat,
+                  " ", cmd.SrcSize.width, "x", cmd.SrcSize.height,
+                  " level=", cmd.Dst.MipLevel, " -> deterministic fill, copy not dropped (#", fn, ")");
+          } else {
+            (astc ? bc_to_astc_image : bc_decode_image)(
+                (const uint8_t *)base + src_off, staging_src->bytesPerRow,
+                dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+          }
 
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
           auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);

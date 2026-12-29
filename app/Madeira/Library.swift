@@ -1849,6 +1849,10 @@ final class LibraryModel: ObservableObject {
         if remember { var played = entry; played.lastPlayed = Date(); save(played) }
         launchDismissLogged = false
         DockStartScreen.shared.begin(dock, at: launchStarted)
+        // fix/dxmt-empty-desktop: a plain desktop-mode launch holds its
+        // starting screen on the window census too (poll), not on a fixed
+        // grace period. A Dock start already enabled the census in begin().
+        if launchInDesktop && dock == nil { winios_window_census_enable(1) }
         sawProcess = false
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
@@ -1865,13 +1869,37 @@ final class LibraryModel: ObservableObject {
         } else if launching {
             if madeira_frame_count() >= launchPresent + 3 {
                 showGameView(reason: "present")
-            } else if winios_surface_present_count() > launchSurface
-                        && (!launchInDesktop || Date().timeIntervalSince(launchStarted) > 12) {
-                // Desktop-mode: the surface that presented first is usually the
-                // empty explorer desktop, not the game. Give the game window a
-                // grace period; a pure-GDI game still reveals via surface after
-                // it, and launchSlow offers the manual button at 30 s.
-                showGameView(reason: launchInDesktop ? "surface-desktop-grace" : "surface")
+            } else if winios_surface_present_count() > launchSurface {
+                if !launchInDesktop {
+                    showGameView(reason: "surface")
+                } else {
+                    // Desktop-mode: the surface that presented first is usually
+                    // the empty explorer desktop, not the game. The old fixed
+                    // 12 s grace still revealed that empty desktop for every
+                    // game whose window took longer (UE titles compiling
+                    // shaders, launchers): explorer presents at ~1 s, so at
+                    // 12 s the condition was already true with no game window.
+                    // Hold on the census instead, as a Dock start does: a game
+                    // window (or a dialog that may need the user) ends the
+                    // starting screen; helper windows only (the empty desktop)
+                    // keep it up. Shapes decide() leaves waiting but that prove
+                    // the game drew something keep the old 12 s reveal, so a
+                    // splash screen or an unreadable owner is no regression.
+                    // 90 s is the backstop (launchStalled also fires then);
+                    // launchSlow offers the manual button at 30 s.
+                    let elapsed = Date().timeIntervalSince(launchStarted)
+                    let desktop = DockStartScreen.desktopScene()
+                    if desktop.scene == .game {
+                        showGameView(reason: "desktop-game-window")
+                    } else if desktop.scene == .steamWindow && elapsed > 4 {
+                        showGameView(reason: "desktop-dialog")
+                    } else if elapsed > 12 && (desktop.otherDrawn || desktop.unknownDrawn) {
+                        showGameView(reason: "desktop-drawn-window")
+                    } else if elapsed > 90 {
+                        fputs("[launch-view] desktop hold timeout shown=\(desktop.shown)\n", stderr)
+                        showGameView(reason: "surface-desktop-timeout")
+                    } else if elapsed > 30 { launchSlow = true }
+                }
             } else if Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
             if !launchStalled, Date().timeIntervalSince(launchStarted) > 90 {
                 launchStalled = true
@@ -1930,6 +1958,9 @@ final class LibraryModel: ObservableObject {
     /// removal of a scrolling view with live content could leave the starting
     /// screen up (and unresponsive) while the game was already presenting.
     func showGameView(reason: String = "button") {
+        // The census was only for the desktop-mode hold above; a Dock start
+        // manages its own census modes in DockStartScreen.
+        if launchInDesktop && !DockStartScreen.shared.active { winios_window_census_enable(0) }
         if launching && !launchDismissLogged {
             launchDismissLogged = true
             fputs("[launch-view] dismissed reason=\(reason) logs=\(launchLogs ? 1 : 0)\n", stderr)

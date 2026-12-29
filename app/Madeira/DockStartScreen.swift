@@ -404,6 +404,30 @@ final class DockStartScreen: ObservableObject {
         winios_window_census_enable(reason == "game-window" ? 2 : 0)
     }
 
+    /// fix/dxmt-empty-desktop: scene for a plain desktop-mode library launch
+    /// (no Dock hold). Same owner classification as a Dock start, plus the two
+    /// shapes decide() leaves in .waiting that still prove something of the
+    /// game's is on screen: a drawn window of a non-Windows program (a splash
+    /// or tool strip), and a drawn game-sized window whose owner could not be
+    /// read. Explorer's own desktop is a helper window, so an empty desktop
+    /// reports neither and the starting screen can keep holding.
+    static func desktopScene() -> (scene: SteamLaunchScene, otherDrawn: Bool, unknownDrawn: Bool, shown: Int) {
+        let windows = censusWindows()
+        let places = SteamLaunchScene.Places.standard
+        let decision = SteamLaunchScene.decide(windows, rendered: false, places: places)
+        var otherDrawn = false, unknownDrawn = false
+        for window in windows where window.visible && window.drawn {
+            switch SteamLaunchScene.owner(window.image, places: places) {
+            case .other: otherDrawn = true
+            case .unknown where window.width >= SteamLaunchScene.gameMinimum.width
+                              && window.height >= SteamLaunchScene.gameMinimum.height:
+                unknownDrawn = true
+            default: break
+            }
+        }
+        return (decision.scene, otherDrawn, unknownDrawn, windows.filter(\.visible).count)
+    }
+
     /// Winios.m's census as SteamLaunchScene reads it.
     private static func censusWindows() -> [SteamLaunchWindow] {
         var raw = [winios_census_window](repeating: winios_census_window(), count: Int(WINIOS_CENSUS_MAX))
