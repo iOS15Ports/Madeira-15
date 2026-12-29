@@ -415,6 +415,7 @@ public:
 
 struct SharedResourceData {
   char mach_port_name[54];
+  char mach_port_name_uv[54];
   D3D11_RESOURCE_DIMENSION dimension;
   union {
     D3D11_TEXTURE1D_DESC desc1d;
@@ -712,11 +713,18 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(tex);
       return S_OK;
     }
-    SharedResourceData runtimeData;
+    SharedResourceData runtimeData = {};
     MakeUniqueSharedName(runtimeData.mach_port_name);
     if (!WMTBootstrapRegister(runtimeData.mach_port_name, mach_port)) {
       ERR("DeviceTexture: Failed to register mach port for shared texture");
       return E_FAIL;
+    }
+    if (allocation->machPort1) {
+      MakeUniqueSharedName(runtimeData.mach_port_name_uv);
+      if (!WMTBootstrapRegister(runtimeData.mach_port_name_uv, allocation->machPort1)) {
+        ERR("DeviceTexture: Failed to register UV plane mach port for shared NV12 texture");
+        runtimeData.mach_port_name_uv[0] = '\0';
+      }
     }
     runtimeData.dimension = tag::dimension;
     memcpy(&runtimeData.desc, pDesc, sizeof(typename tag::DESC1));
@@ -804,8 +812,8 @@ CreateDeviceTexture3D(MTLD3D11Device *pDevice,
 template <typename tag>
 HRESULT
 ImportSharedTextureInternal(
-    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort, REFIID riid,
-    void **ppTexture
+    MTLD3D11Device *pDevice, const typename tag::DESC1 *pDescUnchecked, mach_port_t MachPort,
+    mach_port_t MachPortUV, REFIID riid, void **ppTexture
 ) {
   WMTTextureInfo info;
   typename tag::DESC1 finalDesc;
@@ -817,7 +825,7 @@ ImportSharedTextureInternal(
     if (finalDesc.Format == DXGI_FORMAT_NV12)
       texture->setNV12(true);
   }
-  auto allocation = texture->import(MachPort);
+  auto allocation = texture->import(MachPort, MachPortUV);
   if (!allocation)
     return E_FAIL;
   texture->rename(std::move(allocation));
@@ -880,20 +888,24 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
     ERR("ImportSharedTexture: Failed to look up mach port");
     return E_INVALIDARG;
   }
+  mach_port_t mach_port_uv = 0;
+  if (runtimeData.mach_port_name_uv[0]) {
+    WMTBootstrapLookUp(runtimeData.mach_port_name_uv, &mach_port_uv);
+  }
 
   switch (runtimeData.dimension)
   {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
     return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc1d, mach_port, 0, riid, ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc2d, mach_port, mach_port_uv, riid, ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
     return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc3d, mach_port, 0, riid, ppTexture
     );
   default:
     ERR("ImportSharedTexture: Unsupported resource dimension");
@@ -972,20 +984,24 @@ ImportSharedTextureFromNtHandle(MTLD3D11Device *pDevice, HANDLE hResource, REFII
     ERR("ImportSharedTexture: Failed to look up mach port");
     return E_INVALIDARG;
   }
+  mach_port_t mach_port_uv = 0;
+  if (runtimeData.mach_port_name_uv[0]) {
+    WMTBootstrapLookUp(runtimeData.mach_port_name_uv, &mach_port_uv);
+  }
 
   switch (runtimeData.dimension)
   {
   case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
     return ImportSharedTextureInternal<tag_texture_1d>(
-        pDevice, &runtimeData.desc.desc1d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc1d, mach_port, 0, riid, ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
     return ImportSharedTextureInternal<tag_texture_2d>(
-        pDevice, &runtimeData.desc.desc2d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc2d, mach_port, mach_port_uv, riid, ppTexture
     );
   case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
     return ImportSharedTextureInternal<tag_texture_3d>(
-        pDevice, &runtimeData.desc.desc3d, mach_port, riid, ppTexture
+        pDevice, &runtimeData.desc.desc3d, mach_port, 0, riid, ppTexture
     );
   default:
     ERR("ImportSharedTexture: Unsupported resource dimension");
