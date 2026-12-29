@@ -718,19 +718,46 @@ static void madeira_japanese_prefix(NSString *prefix)
  * wineserver reads the registry. */
 static void madeira_force_gbk_codepage(NSString *prefix)
 {
-    NSArray<NSArray<NSString *> *> *pairs = @[
+    /* #12: Japanese mode must not leave the registry saying GBK while
+     * LC_ALL says 932. Write the Japanese values then, and restore GBK
+     * when it is off, so toggling the switch round-trips. */
+    BOOL jp = madeira_japanese_on();
+    NSArray<NSArray<NSString *> *> *pairs = jp ? @[
+        @[@"\"ACP\"=\"1252\"",          @"\"ACP\"=\"932\""],
+        @[@"\"ACP\"=\"936\"",           @"\"ACP\"=\"932\""],
+        @[@"\"OEMCP\"=\"000\"",         @"\"OEMCP\"=\"932\""],
+        @[@"\"OEMCP\"=\"936\"",         @"\"OEMCP\"=\"932\""],
+        @[@"\"MACCP\"=\"10000\"",       @"\"MACCP\"=\"10001\""],
+        @[@"\"MACCP\"=\"10008\"",       @"\"MACCP\"=\"10001\""],
+        @[@"\"Default\"=\"0409\"",      @"\"Default\"=\"0411\""],
+        @[@"\"Default\"=\"0804\"",      @"\"Default\"=\"0411\""],
+        @[@"@=\"00000409\"",            @"@=\"00000411\""],
+        @[@"@=\"00000804\"",            @"@=\"00000411\""],
+        @[@"\"Locale\"=\"00000c00\"",   @"\"Locale\"=\"00000411\""],
+        @[@"\"Locale\"=\"00000804\"",   @"\"Locale\"=\"00000411\""],
+        @[@"\"LocaleName\"=\"zh-Hans-HK\"", @"\"LocaleName\"=\"ja-JP\""],
+        @[@"\"LocaleName\"=\"zh-CN\"",  @"\"LocaleName\"=\"ja-JP\""],
+    ] : @[
         @[@"\"ACP\"=\"1252\"",          @"\"ACP\"=\"936\""],
+        @[@"\"ACP\"=\"932\"",           @"\"ACP\"=\"936\""],
         @[@"\"OEMCP\"=\"000\"",         @"\"OEMCP\"=\"936\""],
+        @[@"\"OEMCP\"=\"932\"",         @"\"OEMCP\"=\"936\""],
         @[@"\"MACCP\"=\"10000\"",       @"\"MACCP\"=\"10008\""],
+        @[@"\"MACCP\"=\"10001\"",       @"\"MACCP\"=\"10008\""],
         @[@"\"Default\"=\"0409\"",      @"\"Default\"=\"0804\""],
+        @[@"\"Default\"=\"0411\"",      @"\"Default\"=\"0804\""],
         @[@"@=\"00000409\"",            @"@=\"00000804\""],
+        @[@"@=\"00000411\"",            @"@=\"00000804\""],
         @[@"\"Locale\"=\"00000c00\"",   @"\"Locale\"=\"00000804\""],
+        @[@"\"Locale\"=\"00000411\"",   @"\"Locale\"=\"00000804\""],
         @[@"\"LocaleName\"=\"zh-Hans-HK\"", @"\"LocaleName\"=\"zh-CN\""],
+        @[@"\"LocaleName\"=\"ja-JP\"",  @"\"LocaleName\"=\"zh-CN\""],
     ];
     for (NSString *reg in @[@"system.reg", @"user.reg"]) {
         NSString *path = [prefix stringByAppendingPathComponent:reg];
         int hits = ios_reg_replace_pairs(path, pairs);
-        if (hits) LOG("codepage: %{public}s -> GBK (936), %d replacement(s)", reg.UTF8String, hits);
+        if (hits) LOG("codepage: %{public}s -> %s, %d replacement(s)", reg.UTF8String,
+                      jp ? "Shift-JIS (932)" : "GBK (936)", hits);
     }
 }
 
