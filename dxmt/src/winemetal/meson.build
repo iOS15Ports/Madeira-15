@@ -7,6 +7,16 @@ winemetal_src = [
 
 winemetal_ld_args = []
 
+# Wine 11.22's libwinecrt0 (libs/winecrt0/arm64ec.c) now defines
+# __icall_helper_arm64ec itself; llvm-mingw's libmingwex chpe.o defines the
+# same EC dispatch trampoline, so linking winemetal.dll (the only DXMT module
+# that links winecrt0) dies with a duplicate-symbol error. Both definitions
+# dispatch through __os_arm64x_dispatch_icall; allow the duplicate so the
+# linker keeps Wine's, which is listed first on the link line.
+if is_arm64ec
+  winemetal_ld_args += [ '-Wl,--allow-multiple-definition' ]
+endif
+
 winemetal_link_depends = []
 
 wine_build_path = get_option('wine_build_path')
