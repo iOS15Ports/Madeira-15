@@ -11,11 +11,11 @@
 </p>
 
 > [!WARNING]
-> **Madeira-15.6 is an unofficial, AI-written "vibe" backport to iPadOS 15.6, not an official Madeira release.**
+> **Madeira-15 is an unofficial, AI-written "vibe" backport to iPadOS 15, not an official Madeira release.**
 > It has not been reviewed by the upstream author and may be buggy or unstable; use at your own risk.
 > Please do not report issues from this fork to [willfaust/Madeira](https://github.com/willfaust/Madeira). All credit for Madeira belongs to its original authors.
 >
-> **How it runs**: This port relies on [TrollStore](https://github.com/opa334/TrollStore) on iPadOS 15.6 to install and enable JIT (tested with TrollStore on a jailbroken device; **TrollStore Lite has not been tested**). The upstream StikDebug / SideStore instructions below may not apply to this port.
+> **How it runs**: This port relies on [TrollStore](https://github.com/opa334/TrollStore) on iPadOS 15 to install and enable JIT (tested with TrollStore on a jailbroken device; **TrollStore Lite has not been tested**). The upstream StikDebug / SideStore instructions below may not apply to this port.
 
 Madeira runs Windows PC games on an iPhone, with no jailbreak. Games run as they
 are, unmodified, inside a single iOS app.

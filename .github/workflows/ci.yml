@@ -1,4 +1,4 @@
-# port-ci — Madeira iOS 15.6 单 job 串行构建
+# port-ci — Madeira iOS 15 单 job 串行构建
 #
 # 分支纪律（重要）:
 #   * 只允许在 port/ios15.6（正式通道）和 dev（测试通道，需 [build]）上运行；
@@ -60,7 +60,7 @@ jobs:
           submodules: false
           fetch-depth: 1
 
-      - name: Keep the pre-rename checkout path (Madeira-15.6)
+      - name: Keep the pre-rename checkout path (Madeira-15)
         working-directory: ${{ github.workspace }}
         run: |
           old=/Users/runner/work/Madeira/Madeira
@@ -87,8 +87,8 @@ jobs:
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "title=Madeira iOS 15.6 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
-            echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
+            echo "title=Madeira iOS 15 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
+            echo "file=Madeira-15-dev.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Debug" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_REF" != "refs/heads/port/ios15.6" ]; then
@@ -97,8 +97,8 @@ jobs:
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "title=Madeira iOS 15.6 验证构建（不发布）" >> "$GITHUB_OUTPUT"
-            echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
+            echo "title=Madeira iOS 15 验证构建（不发布）" >> "$GITHUB_OUTPUT"
+            echo "file=Madeira-15-dev.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Debug" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
           else
@@ -107,8 +107,8 @@ jobs:
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "title=Madeira iOS 15.6 移植 v$version" >> "$GITHUB_OUTPUT"
-            echo "file=Madeira-15.6-v$version.ipa" >> "$GITHUB_OUTPUT"
+            echo "title=Madeira iOS 15 移植 v$version" >> "$GITHUB_OUTPUT"
+            echo "file=Madeira-15-v$version.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Release" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=NO" >> "$GITHUB_OUTPUT"
           fi
