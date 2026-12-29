@@ -1785,19 +1785,14 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 #ifdef _WIN64
         teb->Tib.StackBase = teb->TlsSlots[WOW64_TLS_CPURESERVED] = cpu;
         teb->Tib.StackLimit = stack.StackLimit;
-        /* Madeira-15.6: a syscall's __TRY frame lives on the KERNEL stack, allocated
-         * just below this user stack; is_valid_frame() only knows the TIB range, so
-         * the frame was rejected and a fault the caller was ready to catch killed
-         * the process. Report the union of the two contiguous stacks. */
-        if (thread_data->kernel_stack &&
-            (ULONG_PTR)thread_data->kernel_stack + kernel_stack_size == (ULONG_PTR)stack.StackLimit)
-        {
-            static int said;
-            teb->Tib.StackLimit = (ULONG_PTR)thread_data->kernel_stack;
-            if (said++ < 3)
-                ERR_(seh)("[stack-union] ml1204 frame check spans the kernel stack too: [%p, %p)\n",
-                          thread_data->kernel_stack, stack.StackBase);
-        }
+        /* Madeira-15.6 ml1204 stack-union dropped for Wine 11.22: the kernel
+         * stack is no longer allocated here just below this user stack -- it
+         * now follows the signal stack in the thread_data allocation
+         * (get_kernel_stack()), so the two are not contiguous and the TIB
+         * range cannot span both. is_valid_frame() still only knows the TIB
+         * range; whether a syscall __TRY frame on the kernel stack is again
+         * rejected ("Exception frame is not in stack limits", dbghelp/GAML
+         * 2026-10-27) needs a device check on this branch. */
         teb->DeallocationStack = stack.DeallocationStack;
 
         /* 32-bit stack.  `limit` is a GUEST ceiling;
