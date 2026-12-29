@@ -115,3 +115,12 @@ int madeira_metal_gate_install(void) {
     });
     return mbg_count;
 }
+
+/* swap-late (build/ntdll-unix/virtual_ios.c) asks whether Metal's no-copy
+ * buffers can be watched so a late swap can move them. That watching is not
+ * implemented yet; returning 0 is the caller's designed fallback (it logs
+ * and disables swap-late). Without this definition the app does not link:
+ * the reference is not weak. */
+int madeira_swap_late_wrap_metal(void) {
+    return 0;
+}

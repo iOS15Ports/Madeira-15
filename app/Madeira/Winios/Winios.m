@@ -576,6 +576,16 @@ static _Atomic(uintptr_t) g_restore_foreground;
  * hit testing then all agree. */
 extern void winios_drv_grow_desktop(int w, int h);
 static _Atomic int g_grow_w, g_grow_h;
+/* The driver side of grow-desktop is not implemented yet, and neither is
+ * the desktop-zorder consumer (build/win32u-unix/driver_ios.c, env-gated).
+ * These no-op definitions keep the app linking with the previous behaviour
+ * (desktop does not grow, z-order is not forwarded); replace them when the
+ * real implementations land. */
+void winios_drv_grow_desktop(int w, int h) { (void)w; (void)h; }
+void winios_window_order(const void *const *hwnds, unsigned int count,
+                         unsigned long long seq) {
+    (void)hwnds; (void)count; (void)seq;
+}
 /* "picture freezes, sound goes on": present stops while the app still pumps
  * messages. Stamp every present so the pump can report how long it has been,
  * once per stall -- that tells a stuck render thread (no presents) from a

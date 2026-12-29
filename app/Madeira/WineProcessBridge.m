@@ -3,6 +3,7 @@
 // to the already-running wineserver thread.
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <os/log.h>
 #import <pthread.h>
 #import "WineProcessBridge.h"
@@ -45,6 +46,19 @@ int madeira_stdin_master = -1;
 int madeira_stdout_master = -1;
 
 int madeira_stdout_is_open(void) { return madeira_stdout_master >= 0; }
+
+/* build/ntdll-unix/process_ios.c hands http(s) addresses a game passes to
+ * winebrowser.exe to the app (weak reference, MADEIRA_OPEN_LINKS-gated
+ * there); open them in Safari. Called on a Wine thread. */
+void wine_open_link_requested(const char *url) {
+    if (!url || !url[0]) return;
+    NSString *s = [NSString stringWithUTF8String:url];
+    NSURL *u = s ? [NSURL URLWithString:s] : nil;
+    if (!u) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    });
+}
 
 long madeira_stdout_read(void *buf, unsigned long len) {
     if (madeira_stdout_master < 0 || !buf || !len) return -1;
