@@ -79,14 +79,28 @@ jobs:
       - name: Release channel
         id: channel
         run: |
-          if [ "$GITHUB_REF" = "refs/heads/dev" ] || [[ "$GITHUB_REF" == refs/heads/exp/* ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/exp/* ]]; then
+            # exp/* is artifact-only: it must never publish to (or delete)
+            # the nightly release that dev owns. 818e5b2b let exp/* share
+            # the nightly channel and an exp build overwrote dev's nightly
+            # IPA; publish=false keeps the IPA as a workflow artifact only.
             echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "title=Madeira iOS 15.6 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
+            echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
+            echo "configuration=Debug" >> "$GITHUB_OUTPUT"
+            echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF" = "refs/heads/dev" ]; then
+            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "title=Madeira iOS 15.6 移植 Nightly（dev 测试构建）" >> "$GITHUB_OUTPUT"
             echo "file=Madeira-15.6-dev.ipa" >> "$GITHUB_OUTPUT"
             echo "configuration=Debug" >> "$GITHUB_OUTPUT"
             echo "debug_dylib=YES" >> "$GITHUB_OUTPUT"
           else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
             version="$(sed -n 's/.*MARKETING_VERSION = \([0-9.]*\);.*/\1/p' app/Madeira.xcodeproj/project.pbxproj | head -1)"
             [ -n "$version" ] || { echo "::error::MARKETING_VERSION not found in project.pbxproj"; exit 1; }
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
@@ -219,6 +233,7 @@ jobs:
           tag: ${{ steps.channel.outputs.tag }}
           title: ${{ steps.channel.outputs.title }}
           prerelease: ${{ steps.channel.outputs.prerelease }}
+          publish: ${{ steps.channel.outputs.publish }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload single-runner logs

@@ -351,6 +351,13 @@ for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
             python3 "$BUILD_DIR/prepare-file-write.py" "$WINE_SRC" "$OBJ_DIR/file.c"
             compile_one "$OBJ_DIR/file.c" "file"
             ;;
+        registry)
+            # NtLoadKeyEx ObjectName validation (see prepare-registry.py):
+            # a zeroed OBJECT_ATTRIBUTES must fail with
+            # STATUS_INVALID_PARAMETER, not fault in get_nt_and_unix_names.
+            python3 "$BUILD_DIR/prepare-registry.py" "$WINE_SRC" "$OBJ_DIR/registry.c"
+            compile_one "$OBJ_DIR/registry.c" "registry"
+            ;;
         *)
             compile_one "$src" "$name"
             ;;

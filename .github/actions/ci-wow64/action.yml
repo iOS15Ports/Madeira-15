@@ -29,7 +29,7 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: app/Madeira/i386-windows
-        key: wine-i386-v2-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ inputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
+        key: wine-i386-v3-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ inputs.dxmtsha }}-${{ hashFiles('build/wine-i386/build.sh', 'build/wine-i386/prepare.py', 'tools/ci/patch-wine-ntdll.py') }}
 
     - name: Prepare Wine submodule & host tools (for 32-bit build)
       if: inputs.mode == 'split' && steps.wow64-cache.outputs.cache-hit != 'true'
@@ -51,7 +51,7 @@ runs:
         path: |
           wine/build-macos
           wine/build-arm64ec
-        key: wine-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+        key: wine-ios15.6-v2-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
     - name: Restore incremental 32-bit build
       id: wow64-build-cache
@@ -61,8 +61,8 @@ runs:
         path: |
           wine/build-i386
           dxmt/build-pe-i386
-        key: wine-i386-build-v3-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
-        restore-keys: wine-i386-build-v3-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-
+        key: wine-i386-build-v4-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-i386/build.sh') }}
+        restore-keys: wine-i386-build-v4-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-
 
     - name: Build 32-bit Windows runtime (Wine i386 + DXMT i386)
       id: wow64

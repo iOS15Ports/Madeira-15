@@ -20,7 +20,34 @@ mkdir -p "$B"
 if [ ! -f "$B/config.status" ]; then
     (cd "$B" && "$SOURCE/configure" --enable-win64 --enable-archs=aarch64 --without-x --without-vulkan --disable-tests)
 fi
-make -C "$B" -j"${JOBS:-$(sysctl -n hw.ncpu)}" dlls/ntdll/aarch64-windows/ntdll.dll
+make -C "$B" -j"${JOBS:-$(sysctl -n hw.ncpu)}" \
+    dlls/ntdll/aarch64-windows/ntdll.dll \
+    dlls/wow64/aarch64-windows/wow64.dll \
+    dlls/wow64win/aarch64-windows/wow64win.dll
 cp "$B/dlls/ntdll/aarch64-windows/ntdll.dll" "$R/app/Madeira/aarch64-windows/ntdll.dll"
 "$TC/aarch64-w64-mingw32-strip" --strip-debug "$R/app/Madeira/aarch64-windows/ntdll.dll"
+# wow64.dll / wow64win.dll embed the 32-bit syscall thunk tables
+# (ALL_SYSCALLS32 / sdwhwin32), indexed by the guest ntdll's syscall id.
+# Wine 11.22 inserted the NtAlpc* entries, shifting every later id
+# (NtInitializeNlsFiles 0x9e -> 0xa4, which was NtLoadKeyEx in the old
+# table). Shipping the committed pre-11.22 wow64.dll next to a rebuilt
+# 11.22 i386 ntdll therefore dispatched locale_init's
+# NtInitializeNlsFiles(ptr, lcid, size) into NtLoadKeyEx with the size
+# pointer as flags and a zeroed OBJECT_ATTRIBUTES (ObjectName NULL),
+# crashing in get_nt_and_unix_names on every 32-bit game. Rebuild both
+# thunk-table DLLs from the pinned wine tree, every time, so the tables
+# can never drift from the guest/host syscall numbering again.
+for dll in wow64 wow64win; do
+    cp "$B/dlls/$dll/aarch64-windows/$dll.dll" "$R/app/Madeira/aarch64-windows/$dll.dll"
+    "$TC/aarch64-w64-mingw32-strip" --strip-debug "$R/app/Madeira/aarch64-windows/$dll.dll"
+done
+# Guard: the rebuilt wow64.dll must carry the 11.22 Alpc thunks. If this
+# string is absent the table is the old numbering and 32-bit games will
+# crash at locale_init exactly as above -- fail the build instead.
+if ! grep -a -q "NtAlpcAcceptConnectPort" "$R/app/Madeira/aarch64-windows/wow64.dll"; then
+    echo "wine-wow64/build.sh: wow64.dll has no NtAlpcAcceptConnectPort thunk;" >&2
+    echo "  its syscall table predates Wine 11.22 and will misdispatch" >&2
+    echo "  NtInitializeNlsFiles (0xa4) into NtLoadKeyEx. Refusing to ship it." >&2
+    exit 1
+fi
 python3 "$R/tools/ci/verify-wow64.py" "$R/app/Madeira"

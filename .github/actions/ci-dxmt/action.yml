@@ -106,7 +106,7 @@ runs:
         path: |
           wine/build-macos
           wine/build-arm64ec
-        key: wine-ios15.6-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
+        key: wine-ios15.6-v2-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ steps.wine-inputs.outputs.key }}
 
     - name: DXMT PE（arm64ec d3d11.dll，内嵌库编成 iOS Metal）
       id: dxmt-pe
