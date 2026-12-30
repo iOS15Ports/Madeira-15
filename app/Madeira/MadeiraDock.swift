@@ -380,6 +380,40 @@ enum MadeiraDock {
     }
 
     @MainActor private static var lastReport = Report()
+    @MainActor private static var reportFileDumped = false
+
+    /// Unconditionally dumps C:\madeira-dock.txt plus a concise CEG/exit summary.
+    @MainActor static func dumpReportFile(reason: String, force: Bool = false) {
+        if reportFileDumped && !force { return }
+        let url = drive.appendingPathComponent("madeira-dock.txt")
+        guard let file = try? FileHandle(forReadingFrom: url) else {
+            SteamLog.event("[dock-diag] reason=\(reason) file=absent")
+            return
+        }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 32769), data.count <= 32768 else {
+            SteamLog.event("[dock-diag] reason=\(reason) file=unreadable-or-oversize")
+            return
+        }
+        reportFileDumped = true
+        let f = parseReport(data).fields
+        SteamLog.event(
+            "[dock-diag] reason=\(reason) "
+            + "ceg-scm=\(f["ceg-scm"] ?? "-") "
+            + "ceg-service-start=\(f["ceg-service-start"] ?? "-") "
+            + "ceg-service-start-retry=\(f["ceg-service-start-retry"] ?? "-") "
+            + "ceg-scm-error=\(f["ceg-scm-error"] ?? "-") "
+            + "ceg-result=\(f["ceg-result"] ?? "-") "
+            + "probe-result=\(f["probe-result"] ?? "-") "
+            + "shutdown-begin=\(f["shutdown-begin"] ?? "-") "
+            + "shutdown-complete=\(f["shutdown-complete"] ?? "-")"
+        )
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        SteamLog.event("[dock-report-file] reason=\(reason) lines=\(lines.count)")
+        for line in lines.prefix(400) {
+            SteamLog.event("[dock-report-file] " + line.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
 
     /// Reads C:\madeira-dock.txt and logs fields that changed ([dock-report]).
     @MainActor static func pollReport() -> Report {
@@ -395,9 +429,7 @@ enum MadeiraDock {
         // its numeric fields are in the diagnostic log (each line is `[steam-host]
         // <round> <field>=<number>`; nothing else is in the file).
         if report.fields["probe-result"] != nil, lastReport.fields["probe-result"] == nil {
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n").filter { $0.hasPrefix("[steam-host] ") }
-            SteamLog.event("[dock-report-file] lines=\(lines.count)")
-            for line in lines.prefix(400) { SteamLog.event("[dock-report-file] " + line.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            dumpReportFile(reason: "probe-result", force: true)
         }
         lastReport = report
         return report
@@ -424,6 +456,7 @@ enum MadeiraDock {
     @MainActor static func writeHandoff(account: String, token: String, appID: Int) throws {
         cleanup()
         lastReport = Report()
+        reportFileDumped = false
         let report = drive.appendingPathComponent("madeira-dock.txt")
         if FileManager.default.fileExists(atPath: report.path) { try FileManager.default.removeItem(at: report) }
         guard let url = transferURL else { throw DockError.message("Dock's private transfer folder is unavailable.") }

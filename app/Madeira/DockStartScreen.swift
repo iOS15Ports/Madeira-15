@@ -313,6 +313,13 @@ final class DockStartScreen: ObservableObject {
 
     /// The session ended.
     func finish() {
+        if active {
+            var crashStatus: UInt32 = 0
+            let hasCrash = wine_crash_exit_status(&crashStatus) != 0
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(started))
+            LogStore.shared.log("[dock-diag-exit] app=\(appID ?? 0) host-started=\(hostStarted ? 1 : 0) exit-observed=\(exitObserved ? 1 : 0) elapsed=\(elapsed)s crash-status=\(hasCrash ? String(format: "0x%08x", crashStatus) : "none")")
+            MainActor.assumeIsolated { MadeiraDock.dumpReportFile(reason: "session-ended") }
+        }
         endHold(reason: "session-ended")
         winios_window_census_enable(0)
         active = false; appID = nil; failure = nil
