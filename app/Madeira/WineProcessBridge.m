@@ -34,6 +34,7 @@
 #include <mach-o/loader.h>
 
 #include "WineProcessBridge.h"
+#include "BuildInfo.h"
 #include "WineServerBridge.h"
 #include "PrefixExtractor.h"
 #include "FEXBridge.h"  // fex_get_jit_write_offset()
@@ -46,6 +47,63 @@ int madeira_stdin_master = -1;
 int madeira_stdout_master = -1;
 
 int madeira_stdout_is_open(void) { return madeira_stdout_master >= 0; }
+static char *g_prefix_path = NULL;
+
+/* exp diagnostic (2026-12-30): one [diag] block per launch so a silent exit
+ * (narci2 Steam) can be told apart from the old WoW64 crash. Log only. */
+static int madeira_diag_file_contains(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb"); if (!f) return -1;
+    char buf[65536]; size_t n, nl = strlen(needle); int found = 0;
+    char tail[64] = ""; size_t tl = 0;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (tl && n >= nl) { char joined[128]; memcpy(joined, tail, tl); memcpy(joined+tl, buf, nl-1 < n ? nl-1 : n); joined[tl+(nl-1<n?nl-1:n)]=0; if (strstr(joined, needle)) { found=1; break; } }
+        buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
+        if (memmem(buf, n, needle, nl)) { found = 1; break; }
+        tl = n > 63 ? 63 : n; memcpy(tail, buf + n - tl, tl);
+    }
+    fclose(f); return found;
+}
+static void madeira_diag_launch(const char *exe_path) {
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSString *bld = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
+    char cwd[1024] = "?"; getcwd(cwd, sizeof cwd);
+    dprintf(STDERR_FILENO, "[diag] madeira-build branch=%s commit=%s version=%s (%s) built=%s %s\n",
+            MADEIRA_BUILD_BRANCH, MADEIRA_BUILD_COMMIT,
+            ver ? ver.UTF8String : "?", bld ? bld.UTF8String : "?", __DATE__, __TIME__);
+    dprintf(STDERR_FILENO, "[diag] launch exe=%s SteamAppId=%s MADEIRA_WG_64BIT=%s cwd=%s\n",
+            exe_path, getenv("SteamAppId") ?: "(unset)",
+            getenv("MADEIRA_WG_64BIT") ?: "(unset)", cwd);
+    char d3d9[64] = "", gl[64] = "";
+    madeira_cfg_get("d3d9", d3d9, sizeof d3d9);
+    madeira_cfg_get("gl-backend", gl, sizeof gl);
+    dprintf(STDERR_FILENO, "[diag] graphics d3d9=%s gl-backend=%s MADEIRA_D3D9=%s (first present logs as [winios] present #1)\n",
+            d3d9[0] ? d3d9 : "(default)", gl[0] ? gl : "(default)", getenv("MADEIRA_D3D9") ?: "(unset)");
+    /* steam_api presence beside the exe (unix path via prefix drive_c) */
+    const char *exe = exe_path;
+    if (exe && (exe[0]=='C'||exe[0]=='c') && exe[1]==':') {
+        char dir[1024]; snprintf(dir, sizeof dir, "%s/drive_c%s", g_prefix_path, exe+2);
+        for (char *q = dir; *q; q++) if (*q=='\\') *q='/';
+        char *sep = strrchr(dir, '/'); if (sep) *sep = 0;
+        char p1[1200], p2[1200];
+        snprintf(p1, sizeof p1, "%s/steam_api.dll", dir);
+        snprintf(p2, sizeof p2, "%s/steam_api64.dll", dir);
+        dprintf(STDERR_FILENO, "[diag] steam_api.dll beside exe: %s, steam_api64.dll: %s (load failure logs as [steam-api])\n",
+                access(p1, F_OK)==0 ? "present" : "absent",
+                access(p2, F_OK)==0 ? "present" : "absent");
+    }
+    /* wow64 table self-check: new Wine 11.22 table carries NtAlpc thunks */
+    NSString *res = [[NSBundle mainBundle] resourcePath];
+    const char *cands[] = {"aarch64-windows/wow64.dll", "wine/aarch64-windows/wow64.dll", NULL};
+    int chk = -1; const char *used = "(not found)";
+    for (int i = 0; cands[i] && chk < 0; i++) {
+        char wp[1200]; snprintf(wp, sizeof wp, "%s/%s", res.UTF8String, cands[i]);
+        chk = madeira_diag_file_contains(wp, "NtAlpcAcceptConnectPort");
+        if (chk >= 0) used = cands[i];
+    }
+    dprintf(STDERR_FILENO, "[diag] wow64 table self-check %s: NtAlpc thunk %s (1=new 11.22 table, 0=old table, -1=file not found)\n",
+            used, chk==1 ? "present" : chk==0 ? "ABSENT" : "unknown");
+}
+
 
 /* build/ntdll-unix/process_ios.c hands http(s) addresses a game passes to
  * winebrowser.exe to the app (weak reference, MADEIRA_OPEN_LINKS-gated
@@ -434,7 +492,7 @@ int wine_crash_exit_status(uint32_t *status) {
     if (status) *status = (uint32_t)value;
     return 1;
 }
-static char *g_prefix_path = NULL;
+/* g_prefix_path defined near the top for the [diag] helper */
 
 /* Export MADEIRA_DOCS_DIR before main(), while HOME is still the app container.
  * The in-app wineserver thread sets HOME to the Wine prefix before it creates its
@@ -2996,6 +3054,7 @@ static void *wine_process_thread(void *arg) {
         for (int i = 0; i < extra_argc; i++) argv[argc++] = extra_argv[i];
         argv[argc] = NULL;
         dprintf(STDERR_FILENO, "[WineProc] argv[1] = %s\n", exe_path);
+        madeira_diag_launch(exe_path);
         /* An argument may be a credential (a sign-in token, a password): each is
          * logged as a redacted copy; argv itself is passed on unchanged. */
         int credential_next = 0;
@@ -3094,8 +3153,10 @@ static void *wine_process_thread(void *arg) {
 
         if (setjmp(wine_ios_exit_jmpbuf) == 0) {
             __wine_main(argc, argv);
+            dprintf(STDERR_FILENO, "[diag] guest __wine_main returned normally, exit code=%d (0x%08x)\n", wine_ios_exit_code, (unsigned)wine_ios_exit_code);
             dprintf(STDERR_FILENO, "[WineProc] __wine_main returned normally\n");
         } else {
+            dprintf(STDERR_FILENO, "[diag] guest exited code=%d (0x%08x) via longjmp/NtTerminateProcess path\n", wine_ios_exit_code, (unsigned)wine_ios_exit_code);
             dprintf(STDERR_FILENO, "[WineProc] Wine exited with code %d (caught by longjmp)\n", wine_ios_exit_code);
         }
 

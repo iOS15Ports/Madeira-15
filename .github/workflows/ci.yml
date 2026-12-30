@@ -215,6 +215,11 @@ jobs:
           winesha: ${{ steps.envmeta.outputs.winesha }}
           dxmtsha: ${{ steps.envmeta.outputs.dxmtsha }}
 
+      - name: Stamp build commit for [diag] log
+        run: |
+          printf '#define MADEIRA_BUILD_COMMIT "%s"\n#define MADEIRA_BUILD_BRANCH "%s"\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" > app/Madeira/BuildInfo.h
+          cat app/Madeira/BuildInfo.h
+
       - name: "[single] stage: app (disk check)"
         run: |
           echo "::notice::[single] starting stage: app"
