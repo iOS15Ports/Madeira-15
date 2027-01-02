@@ -580,7 +580,12 @@ bool
 bcn_decode_image_neon(
     const uint8_t *src, size_t src_pitch, uint8_t *dst, size_t dst_pitch, uint32_t width, uint32_t height, int kind
 ) {
-  static const bool on = bcn_neon_on();
+  static int cached = -1;
+  int on = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (on < 0) {
+    on = bcn_neon_on() ? 1 : 0;
+    __atomic_store_n(&cached, on, __ATOMIC_RELAXED);
+  }
   if (!on)
     return false;
   switch (kind) {
