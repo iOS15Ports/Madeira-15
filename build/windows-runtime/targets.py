@@ -14,7 +14,7 @@ DXMT = {'d3d9.dll', 'd3d9shim.dll', 'd3d9-emulated.dll', 'd3d10core.dll',
         'd3d11.dll', 'dxgi.dll', 'winemetal.dll', 'nvapi64.dll'}
 CUSTOM = {'faultrep.dll', 'madeira_d3d12.dll', 'xtajit64.dll', 'xtajit.dll',
           'dockhost.exe', 'dock-notices.txt', 'wineios.drv', 'tftrace-x64.dll',
-          'xgameruntime.dll'}
+          'xgameruntime.dll', 'vulkan-1.dll'}
 
 
 WOW64_LOADER = {'ntdll.dll', 'wow64.dll', 'wow64win.dll'}

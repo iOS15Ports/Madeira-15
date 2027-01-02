@@ -101,10 +101,12 @@ runs:
       shell: bash
       working-directory: /Users/runner/work/Madeira/Madeira
       run: |
+        shopt -s nullglob
         for sub in arm64ec-windows aarch64-windows vulkan/arm64ec-windows; do
-          if [ -d "build/wine-pe/stage/$sub" ]; then
+          files=(build/wine-pe/stage/"$sub"/*)
+          if [ "${#files[@]}" -gt 0 ]; then
             mkdir -p "app/Madeira/$sub"
-            cp -p build/wine-pe/stage/"$sub"/* "app/Madeira/$sub/"
+            cp -p "${files[@]}" "app/Madeira/$sub/"
           fi
         done
 

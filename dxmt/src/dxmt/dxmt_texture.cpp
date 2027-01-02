@@ -267,7 +267,7 @@ Texture::import(mach_port_t mach_port, mach_port_t mach_port1) {
       plane1_info.width = std::max(1u, info.width >> 1);
       plane1_info.height = std::max(1u, info.height >> 1);
       plane1_info.mach_port = mach_port1;
-      ta->plane1_ = mach_port1 ? device_.newSharedTexture(plane1_info) : nullptr;
+      ta->plane1_ = mach_port1 ? device_.newSharedTexture(plane1_info) : WMT::Reference<WMT::Texture>{};
       if (!ta->plane1_) {
         plane1_info.mach_port = 0;
         ta->plane1_ = device_.newTexture(plane1_info);
