@@ -50,4 +50,15 @@ if ! grep -a -q "NtAlpcAcceptConnectPort" "$R/app/Madeira/aarch64-windows/wow64.
     echo "  NtInitializeNlsFiles (0xa4) into NtLoadKeyEx. Refusing to ship it." >&2
     exit 1
 fi
+# Guard: wow64win.dll must carry Wine 11.22's sdwhwin32 win32u thunks
+# (NtUserSetWindowFNID / NtUserGetPointerType moved from stubs to real
+# win32u imports in Wine 11.22).
+wow64win_imports="$("$TC/llvm-readobj" --coff-imports "$R/app/Madeira/aarch64-windows/wow64win.dll")"
+for sym in NtUserSetWindowFNID NtUserGetPointerType; do
+    if ! printf '%s\n' "$wow64win_imports" | grep -q "Symbol: $sym"; then
+        echo "wine-wow64/build.sh: wow64win.dll does not import $sym from win32u.dll;" >&2
+        echo "  its win32k thunk table predates Wine 11.22. Refusing to ship it." >&2
+        exit 1
+    fi
+done
 python3 "$R/tools/ci/verify-wow64.py" "$R/app/Madeira"

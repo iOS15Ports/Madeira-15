@@ -6447,11 +6447,17 @@ _MTLDevice_newSharedTexture(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
 
   if (info->mach_port) {
+#if TARGET_OS_IOS
+    if (![MTLSharedTextureHandle instancesRespondToSelector:@selector(initWithMachPort:)]) {
+      params->ret = 0;
+      return STATUS_SUCCESS;
+    }
+#endif
     MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
-    id<MTLTexture> ret = [device newSharedTextureWithHandle:handle];
-    extract_texture_descriptor(ret, info);
+    id<MTLTexture> ret = handle ? [device newSharedTextureWithHandle:handle] : nil;
+    if (ret) extract_texture_descriptor(ret, info);
     params->ret = (obj_handle_t)ret;
-    info->gpu_resource_id = madeira_gpu_resource_id(ret);
+    info->gpu_resource_id = ret ? madeira_gpu_resource_id(ret) : 0;
     [handle release];
   } else {
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
@@ -6460,12 +6466,22 @@ _MTLDevice_newSharedTexture(void *obj) {
     params->ret = (obj_handle_t)ret;
     info->gpu_resource_id = madeira_gpu_resource_id(ret);
 #if TARGET_OS_IOS
-    /* iOS cannot call bootstrap_register2, so WMTBootstrapRegister/LookUp use
-     * an in-process registry below; all Wine threads/processes share one host
-     * process on iOS. Fall back to 0 only if handle creation fails. */
-    MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
-    info->mach_port = handle ? [handle createMachPort] : 0;
-    [handle release];
+    /* Default off on iOS (ml866 unshared fallback) while Wine 11.22 stabilizes:
+     * opt-in via MADEIRA_IOS_SHARED_TEX=1 to test in-process mach port sharing
+     * (guarded for private createMachPort SPI availability). */
+    static int ios_shared_tex_on = -1;
+    if (ios_shared_tex_on < 0) {
+      const char *e = getenv("MADEIRA_IOS_SHARED_TEX");
+      ios_shared_tex_on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    if (ios_shared_tex_on && ret) {
+      MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
+      info->mach_port = (handle && [handle respondsToSelector:@selector(createMachPort)])
+                          ? [handle createMachPort] : 0;
+      [handle release];
+    } else {
+      info->mach_port = 0;
+    }
 #else
     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
     info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
@@ -6483,10 +6499,10 @@ extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, ma
 #if TARGET_OS_IOS
 /* In-process mach port registry for iOS where bootstrap_register2 is blocked
  * by the sandbox. Every Wine process in Madeira runs inside the same host
- * process, so cross-D3D11-device sharing (e.g. ElectraPlayer video) can pass
- * MTLSharedTextureHandle mach ports through this table. */
+ * process, so cross-D3D11-device sharing (when MADEIRA_IOS_SHARED_TEX=1) can
+ * pass MTLSharedTextureHandle mach ports through this table. */
 struct ios_wmt_port_entry {
-  char name[64];
+  char name[128];
   mach_port_t port;
 };
 static pthread_mutex_t g_ios_wmt_port_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -6502,6 +6518,8 @@ _WMTBootstrapRegister(void *obj) {
   pthread_mutex_lock(&g_ios_wmt_port_lock);
   for (size_t i = 0; i < g_ios_wmt_port_count; i++) {
     if (strncmp(g_ios_wmt_ports[i].name, params->name, sizeof(g_ios_wmt_ports[i].name)) == 0) {
+      if (g_ios_wmt_ports[i].port && g_ios_wmt_ports[i].port != params->mach_port)
+        mach_port_deallocate(mach_task_self(), g_ios_wmt_ports[i].port);
       g_ios_wmt_ports[i].port = params->mach_port;
       pthread_mutex_unlock(&g_ios_wmt_port_lock);
       return STATUS_SUCCESS;
@@ -6549,8 +6567,8 @@ _WMTBootstrapLookUp(void *obj) {
       break;
     }
   }
-  if (rp)
-    mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_SEND, 1);
+  if (rp && mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
+    rp = 0;
   pthread_mutex_unlock(&g_ios_wmt_port_lock);
   params->mach_port = rp;
   return rp ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;

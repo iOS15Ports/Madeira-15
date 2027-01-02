@@ -446,8 +446,6 @@ HWINSTA WINAPI NtUserCreateWindowStation( OBJECT_ATTRIBUTES *attr, ACCESS_MASK a
     }
     if ((status = wine_server_alloc_object_attributes( attr, &objattr, &len )))
     {
-        dprintf( 2, "[winios-ws] CreateWindowStation alloc_objattr failed status=0x%x root=%p name_len=%u\n",
-                 (unsigned)status, attr->RootDirectory, attr->ObjectName ? attr->ObjectName->Length : 0 );
         RtlSetLastWin32Error( RtlNtStatusToDosError(status) );
         return 0;
     }
@@ -457,13 +455,10 @@ HWINSTA WINAPI NtUserCreateWindowStation( OBJECT_ATTRIBUTES *attr, ACCESS_MASK a
         req->access = access;
         req->flags  = 0;
         wine_server_add_data( req, objattr, len );
-        status = wine_server_call_err( req );
+        wine_server_call_err( req );
         ret = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
-    if (!ret || status)
-        dprintf( 2, "[winios-ws] CreateWindowStation failed status=0x%x ret=%p attr_root=%p obj_root=0x%x obj_name_len=%u len=%u\n",
-                 (unsigned)status, ret, attr->RootDirectory, objattr->rootdir, objattr->name_len, (unsigned)len );
     free( objattr );
     return ret;
 }
@@ -536,9 +531,6 @@ BOOL WINAPI NtUserSetProcessWindowStation( HWINSTA handle )
     return ret;
 }
 
-static __thread int in_winstation_init;
-void winstation_init(void);
-
 /***********************************************************************
  *           NtUserCreateDesktopEx   (win32u.@)
  */
@@ -551,7 +543,6 @@ HDESK WINAPI NtUserCreateDesktopEx( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *dev
     NTSTATUS status;
     data_size_t len;
     struct object_attributes *objattr;
-    OBJECT_ATTRIBUTES local_attr;
 
     if ((device && device->Length) || (devmode && !(flags & DF_WINE_VIRTUAL_DESKTOP)))
     {
@@ -563,46 +554,8 @@ HDESK WINAPI NtUserCreateDesktopEx( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *dev
         RtlSetLastWin32Error( ERROR_FILENAME_EXCED_RANGE );
         return 0;
     }
-    /* Madeira: bundled pre-11.22 user32.dll passes the WindowStations directory handle
-     * (or NULL) in attr->RootDirectory, whereas Wine 11.22 create_desktop expects the
-     * process window station handle (desktop_link_name checks parent->ops == &winstation_ops). */
-    local_attr = *attr;
-    if (!local_attr.RootDirectory)
+    if ((status = wine_server_alloc_object_attributes( attr, &objattr, &len )))
     {
-        HANDLE winsta = NtUserGetProcessWindowStation();
-        if (!winsta && !in_winstation_init)
-        {
-            dprintf( 2, "[winios-ws] CreateDesktopEx: RootDirectory=NULL and process winstation=0, running winstation_init()\n" );
-            winstation_init();
-            winsta = NtUserGetProcessWindowStation();
-        }
-        local_attr.RootDirectory = winsta;
-    }
-    else
-    {
-        static const WCHAR winsta_typeW[] = {'W','i','n','d','o','w','S','t','a','t','i','o','n',0};
-        WCHAR type_buf[32];
-        if (!NtUserGetObjectInformation( local_attr.RootDirectory, UOI_TYPE, type_buf, sizeof(type_buf), NULL ) ||
-            wcscmp( type_buf, winsta_typeW ))
-        {
-            HANDLE winsta = NtUserGetProcessWindowStation();
-            if (!winsta && !in_winstation_init)
-            {
-                dprintf( 2, "[winios-ws] CreateDesktopEx: non-winstation RootDirectory=%p and process winstation=0, running winstation_init()\n",
-                         local_attr.RootDirectory );
-                winstation_init();
-                winsta = NtUserGetProcessWindowStation();
-            }
-            dprintf( 2, "[winios-ws] CreateDesktopEx: replacing non-winstation RootDirectory %p with winstation %p\n",
-                     local_attr.RootDirectory, winsta );
-            local_attr.RootDirectory = winsta;
-        }
-    }
-    if ((status = wine_server_alloc_object_attributes( &local_attr, &objattr, &len )))
-    {
-        dprintf( 2, "[winios-ws] CreateDesktopEx alloc_objattr failed status=0x%x attr_root=%p local_root=%p name_len=%u\n",
-                 (unsigned)status, attr->RootDirectory, local_attr.RootDirectory,
-                 attr->ObjectName ? attr->ObjectName->Length : 0 );
         RtlSetLastWin32Error( RtlNtStatusToDosError(status) );
         return 0;
     }
@@ -611,16 +564,12 @@ HDESK WINAPI NtUserCreateDesktopEx( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *dev
         req->access = access;
         req->flags  = flags;
         wine_server_add_data( req, objattr, len );
-        status = wine_server_call_err( req );
+        wine_server_call_err( req );
         ret = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
-    if (!ret || status)
-        dprintf( 2, "[winios-ws] CreateDesktopEx failed status=0x%x ret=%p flags=0x%x attr_root=%p local_root=%p proc_ws=%p obj_root=0x%x obj_name_len=%u len=%u\n",
-                 (unsigned)status, ret, flags, attr->RootDirectory, local_attr.RootDirectory,
-                 NtUserGetProcessWindowStation(), objattr->rootdir, objattr->name_len, (unsigned)len );
     free( objattr );
-    if (!ret || !devmode) return ret;
+    if (!devmode) return ret;
 
     lstrcpynW( buffer, attr->ObjectName->Buffer, attr->ObjectName->Length / sizeof(WCHAR) + 1 );
     if (!user_driver->pCreateDesktop( buffer, devmode->dmPelsWidth, devmode->dmPelsHeight ))
@@ -1378,13 +1327,12 @@ void winstation_init(void)
 {
     RTL_USER_PROCESS_PARAMETERS *params = RtlGetCurrentPeb()->ProcessParameters;
     WCHAR *winstation = NULL, *desktop = NULL, *buffer = NULL;
-    HANDLE handle = 0, dir = NULL;
+    HANDLE handle, dir = NULL;
     OBJECT_ATTRIBUTES attr;
     UNICODE_STRING str;
 
     static const WCHAR winsta0[] = {'W','i','n','S','t','a','0',0};
 
-    in_winstation_init++;
     if (params->Desktop.Length)
     {
         buffer = malloc( params->Desktop.Length + sizeof(WCHAR) );
@@ -1410,10 +1358,7 @@ void winstation_init(void)
         handle = NtUserCreateWindowStation( &attr, STANDARD_RIGHTS_REQUIRED | WINSTA_ALL_ACCESS, 0, 0, 0, 0, 0 );
         if (handle)
         {
-            BOOL ok = NtUserSetProcessWindowStation( handle );
-            if (!ok)
-                dprintf( 2, "[winios-ws] winstation_init: SetProcessWindowStation(%p) failed err=%u\n",
-                         handle, (unsigned)RtlGetLastWin32Error() );
+            NtUserSetProcessWindowStation( handle );
             /* only WinSta0 is visible */
             if (!winstation || !wcsicmp( winstation, winsta0 ))
             {
@@ -1423,11 +1368,6 @@ void winstation_init(void)
                 flags.dwFlags   = WSF_VISIBLE;
                 NtUserSetObjectInformation( handle, UOI_FLAGS, &flags, sizeof(flags) );
             }
-        }
-        else
-        {
-            dprintf( 2, "[winios-ws] winstation_init: CreateWindowStation failed dir=%p err=%u desktop_param_len=%u\n",
-                     dir, (unsigned)RtlGetLastWin32Error(), params->Desktop.Length );
         }
     }
     if (buffer || !NtUserGetThreadDesktop( GetCurrentThreadId() ))
@@ -1442,5 +1382,4 @@ void winstation_init(void)
     }
     NtClose( dir );
     free( buffer );
-    in_winstation_init--;
 }
