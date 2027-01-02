@@ -62,7 +62,7 @@ TextureView::TextureView(TextureAllocation *allocation, TextureViewKey key, Text
       descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize, descriptor.swizzle, gpuResourceID
   );
-  if (!texture.ptr()) {
+  if (!texture) {
     /* fix/dxmt-empty-desktop: a null view binds as sampling nothing; the
      * winemetal layer logs its nil (local fallback / remote), this names the
      * DXMT descriptor that produced it. Rate-limited. */
