@@ -22460,8 +22460,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 #endif
             if (!ceiling_relaxable)
             {
+                static int ps_diag = -1;
                 static unsigned ps_n;
-                if (++ps_n <= 16)
+                if (ps_diag < 0)
+                {
+                    const char *e = getenv( "MADEIRA_DIAG" );
+                    ps_diag = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+                }
+                if (ps_diag && ++ps_n <= 16)
                     dprintf( 2, "[alloc-scan] size=0x%zx view=0x%zx top_down=%d start=%p end=%p limit=%p..%p errno=%d fail=%p\n",
                              size, view_size, top_down, start, end, (void *)limit_low, (void *)limit_high,
                              ios_scan_fail_errno, ios_scan_fail_addr );

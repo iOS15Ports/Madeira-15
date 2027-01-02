@@ -4866,8 +4866,12 @@ public:
         }
       }
       if (is_nv12) {
+        static const bool s_nv12_diag_on = [] {
+          const char *e = getenv("MADEIRA_DIAG");
+          return e && e[0] == '1' && !e[1];
+        }();
         static std::atomic<uint32_t> s_nv12_upd_log{0};
-        if (s_nv12_upd_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+        if (s_nv12_diag_on && s_nv12_upd_log.fetch_add(1, std::memory_order_relaxed) < 4) {
           const uint8_t *yb = (const uint8_t *)pSrcData;
           const uint8_t *uvb = yb + (size_t)SrcRowPitch * cmd.DstSize.height;
           WARN("[nv12-upd] cpu dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
@@ -4996,8 +5000,12 @@ public:
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) {
+          static const bool s_nv12_buf_diag_on = [] {
+            const char *e = getenv("MADEIRA_DIAG");
+            return e && e[0] == '1' && !e[1];
+          }();
           static std::atomic<uint32_t> s_nv12_buf_log{0};
-          if (s_nv12_buf_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+          if (s_nv12_buf_diag_on && s_nv12_buf_log.fetch_add(1, std::memory_order_relaxed) < 4) {
             WARN("[nv12-upd] buf dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
                  " dstH=", cmd.Dst.Height, " pitch=", SrcRowPitch, " depthPitch=", SrcDepthPitch);
           }

@@ -2002,6 +2002,33 @@ static void *wine_process_thread(void *arg) {
          * for diagnostic/profiling sessions. */
         setenv("MADEIRA_QUIET", "1", 1);
 
+        /* Release vs dev build channel marker (Info.plist MadeiraBuildChannel,
+         * injected by CI from build configuration). Release builds stay quiet by
+         * default (MADEIRA_LEAN_DIAG=1, keeping [xp] counters and stuck-store
+         * repair plus all fatal/ERR logs) while still letting users opt in with
+         * MADEIRA_DIAG=1 or MADEIRA_LEAN_DIAG=0 in madeira.cfg/env. */
+        {
+            NSString *ch = [NSBundle mainBundle].infoDictionary[@"MadeiraBuildChannel"];
+            const char *default_ch =
+#ifdef DEBUG
+                "dev";
+#else
+                "release";
+#endif
+            const char *effective_ch = (ch && [ch isEqualToString:@"release"]) ? "release"
+                                     : (ch && [ch isEqualToString:@"dev"]) ? "dev"
+                                     : default_ch;
+            setenv("MADEIRA_BUILD_CHANNEL", effective_ch, 0);
+            const char *active_ch = getenv("MADEIRA_BUILD_CHANNEL");
+            const char *diag_env = getenv("MADEIRA_DIAG");
+            int diag_on = diag_env && diag_env[0] == '1' && diag_env[1] == '\0';
+            if (active_ch && strcmp(active_ch, "release") == 0 && !diag_on)
+                setenv("MADEIRA_LEAN_DIAG", "1", 0);
+            const char *lean_env = getenv("MADEIRA_LEAN_DIAG");
+            dprintf(STDERR_FILENO, "[WineProc] channel=%s diag=%d lean=%s\n",
+                    active_ch ? active_ch : default_ch, diag_on, lean_env ? lean_env : "0");
+        }
+
         /* task #34 share/purge-probe experiments CONCLUDED 2026-07-14
          * (remap-sharing dead; pool not purgeable; ml76 wall = mismatched
          * MADV_FREE/MADV_FREE_REUSE pair). Probe machinery stays in

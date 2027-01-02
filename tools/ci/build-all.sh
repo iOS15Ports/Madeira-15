@@ -946,12 +946,16 @@ stage_app() {
   # the two configurations side by side and the app cache expects that path.
   CONFIG="${MADEIRA_CONFIG:-Debug}"
   DEBUG_DYLIB="${MADEIRA_DEBUG_DYLIB:-YES}"
+  BUILD_CHANNEL="dev"
+  if [ "$CONFIG" = "Release" ]; then
+    BUILD_CHANNEL="release"
+  fi
   # Test and formal channels must not share a version: iOS/TrollStore treat a
   # same-version reinstall as unchanged and can keep launching the old binary
   # (the install-twice problem). Dev packages therefore get 0.2.<run number>
   # (decimal part increments every package; build number also encodes the
   # attempt so a rerun differs), while the formal channel keeps the project
-  # version (0.2.0) untouched.
+  # version (e.g. 0.2.1) untouched.
   VERSION_SETTINGS=""
   EXPECTED_SHORT_VERSION=""
   EXPECTED_BUILD_VERSION=""
@@ -961,6 +965,7 @@ stage_app() {
     VERSION_SETTINGS="MARKETING_VERSION=$EXPECTED_SHORT_VERSION CURRENT_PROJECT_VERSION=$EXPECTED_BUILD_VERSION"
     echo "  测试版版本号: $EXPECTED_SHORT_VERSION ($EXPECTED_BUILD_VERSION)"
   fi
+  echo "  构建通道: $BUILD_CHANNEL ($CONFIG)"
   step "xcodebuild 编译冒烟 ($CONFIG, 未签名, DerivedData=$DD)"
   rc=0
   tic
@@ -969,6 +974,7 @@ stage_app() {
     -derivedDataPath "$DD" \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     ENABLE_DEBUG_DYLIB="$DEBUG_DYLIB" \
+    MADEIRA_BUILD_CHANNEL="$BUILD_CHANNEL" \
     COMPILER_INDEX_STORE_ENABLE=NO \
     COMPILATION_CACHE_ENABLE_CACHING=YES \
     SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
