@@ -19,6 +19,7 @@ enum LibraryPrefs {
     private static let realSuspendKey = "madeira.library.realSuspend"
     private static let gpuCardKey = "madeira.library.gpuCard"
     private static let japaneseKey = "madeira.library.japanese"
+    private static let codepageKey = "madeira.library.codepage"
 
     private static func dict<T>(_ key: String) -> [String: T] {
         (UserDefaults.standard.dictionary(forKey: key) as? [String: T]) ?? [:]
@@ -48,6 +49,15 @@ enum LibraryPrefs {
     static func japanese(_ windowsPath: String) -> Bool { (dict(japaneseKey) as [String: Bool])[windowsPath] ?? false }
     static func setJapanese(_ on: Bool, for windowsPath: String) { store(on ? true : nil, japaneseKey, windowsPath) }
 
+    /// "Encoding / code page": nil follows system language (Simplified Chinese -> 936,
+    /// Japanese -> 932), or explicit "936", "932", "1252" for this game only via session env
+    /// (MADEIRA_CODEPAGE) so the shared prefix is never mutated per game.
+    static func codepage(_ windowsPath: String) -> String? { (dict(codepageKey) as [String: String])[windowsPath] }
+    static func setCodepage(_ cp: String?, for windowsPath: String) {
+        let cleaned = cp.flatMap { ["936", "932", "1252"].contains($0) ? $0 : nil }
+        store(cleaned, codepageKey, windowsPath)
+    }
+
     /// "Graphics card the game sees": a GPUCards id, nil for no choice.
     static func gpuCard(_ windowsPath: String) -> String? { (dict(gpuCardKey) as [String: String])[windowsPath] }
     static func setGPUCard(_ id: String?, for windowsPath: String) { store(id.flatMap { $0.isEmpty ? nil : $0 }, gpuCardKey, windowsPath) }
@@ -65,6 +75,7 @@ enum LibraryPrefs {
         if nvidia(windowsPath) { out["nvidia"] = true }
         if olderNvidia(windowsPath) { out["olderNvidia"] = true }
         if japanese(windowsPath) { out["japanese"] = true }
+        if let cp = codepage(windowsPath) { out["codepage"] = cp }
         if let suspend = realSuspend(windowsPath) { out["realSuspend"] = suspend }
         return out
     }
@@ -76,6 +87,7 @@ enum LibraryPrefs {
         setNvidia(switches["nvidia"] as? Bool ?? false, for: windowsPath)
         setOlderNvidia(switches["olderNvidia"] as? Bool ?? false, for: windowsPath)
         setJapanese(switches["japanese"] as? Bool ?? false, for: windowsPath)
+        setCodepage(switches["codepage"] as? String, for: windowsPath)
         setRealSuspend(switches["realSuspend"] as? Bool, for: windowsPath)
     }
 

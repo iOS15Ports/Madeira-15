@@ -4574,8 +4574,34 @@ struct LibraryDetail: View {
             Toggle(isOn: Binding(get: { bcd.wineVCRT }, set: { on in bcd.wineVCRT = on; LibraryPrefs.setWineVCRT(on, for: entry.windowsPath) })) {
                 compatLabel("Wine's C++ runtime", "Instead of the game's msvcp/vcruntime")
             }
+            // Per-game encoding / code page (LibraryPrefs.codepage, BCDLaunch.applyCodepage, WineProcessBridge.m).
+            Picker(selection: Binding(get: { bcd.codepage },
+                                      set: { v in
+                bcd.codepage = v
+                LibraryPrefs.setCodepage(v.isEmpty ? nil : v, for: entry.windowsPath)
+                let jp = (v == "932")
+                bcd.japanese = jp
+                LibraryPrefs.setJapanese(jp, for: entry.windowsPath)
+            })) {
+                Text("System default").tag("")
+                Text("Simplified Chinese (cp936 / GBK)").tag("936")
+                Text("Japanese (cp932 / Shift-JIS)").tag("932")
+                Text("Western (cp1252 / English)").tag("1252")
+            } label: {
+                compatLabel("Encoding / code page", "Follows system language by default (cp936 for Simplified Chinese, cp932 for Japanese); applies to this game only without mutating the shared prefix")
+            }
             // Japanese locale (LibraryPrefs.japanese, BCDLaunch.applyExtras, WineProcessBridge.m).
-            Toggle(isOn: Binding(get: { bcd.japanese }, set: { on in bcd.japanese = on; LibraryPrefs.setJapanese(on, for: entry.windowsPath) })) {
+            Toggle(isOn: Binding(get: { bcd.japanese }, set: { on in
+                bcd.japanese = on
+                LibraryPrefs.setJapanese(on, for: entry.windowsPath)
+                if on {
+                    bcd.codepage = "932"
+                    LibraryPrefs.setCodepage("932", for: entry.windowsPath)
+                } else if bcd.codepage == "932" {
+                    bcd.codepage = ""
+                    LibraryPrefs.setCodepage(nil, for: entry.windowsPath)
+                }
+            })) {
                 compatLabel("Japanese locale", "For Japanese games and visual novels whose text shows as squares or gibberish, or that do not start")
             }
             // madeira-bcd: MADEIRA_REAL_SUSPEND for this game (BCDLaunch.realSuspend).
@@ -4863,6 +4889,7 @@ struct LibraryDetail: View {
 struct BCDGameValues {
     var avx = false, nvidia = false, olderNvidia = false, wineVCRT = false, japanese = false
     var gpuCard = ""
+    var codepage = ""
     var realSuspend: Bool? = nil, unityIL2CPP = false
     var configText = ""
     init() {}
@@ -4873,6 +4900,7 @@ struct BCDGameValues {
         gpuCard = LibraryPrefs.gpuCard(windowsPath) ?? ""
         wineVCRT = LibraryPrefs.wineVCRT(windowsPath)
         japanese = LibraryPrefs.japanese(windowsPath)
+        codepage = LibraryPrefs.codepage(windowsPath) ?? (japanese ? "932" : "")
         realSuspend = LibraryPrefs.realSuspend(windowsPath)
         configText = GameProfile(windowsPath: windowsPath).text
     }
