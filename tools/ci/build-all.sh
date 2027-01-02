@@ -835,12 +835,12 @@ stage_wine() {
 
   export PATH="$R/toolchains/$LLVM_MINGW_NAME/bin:$PATH"
 
-  step "wine configure: build-macos (config.h + widl 头文件)"
+  step "wine configure: build-macos (config.h + host tools + aarch64 PE rules)"
   if [ ! -f wine/build-macos/Makefile ]; then
     mkdir -p wine/build-macos
-    (cd wine/build-macos && wine_host_command ../configure --enable-win64 --disable-tests --without-x)
+    (cd wine/build-macos && wine_host_command ../configure --enable-archs=aarch64 --disable-tests --without-x --without-freetype --without-gnutls --enable-winegstreamer)
   fi
-  wine_host_command make -C wine/build-macos -j "$NPROC" include/all
+  wine_host_command make -C wine/build-macos -j "$NPROC" tools/all tools/widl/all tools/winebuild/all include/all
   hdrs_m="$(find wine/build-macos/include -name '*.h' 2>/dev/null | wc -l | tr -d ' ')"
   echo "  build-macos 生成头文件数: $hdrs_m"
   [ -f wine/build-macos/include/config.h ] || { echo "::error::build-macos/include/config.h 缺失"; exit 1; }
@@ -852,7 +852,7 @@ stage_wine() {
   if [ ! -f wine/build-arm64ec/config.status ]; then
     mkdir -p wine/build-arm64ec
     (cd wine/build-arm64ec && \
-      wine_host_command ../configure --enable-archs=arm64ec --without-x --disable-tests --enable-winegstreamer)
+      wine_host_command ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
   fi
   wine_host_command make -C wine/build-arm64ec -j "$NPROC" include/all
 

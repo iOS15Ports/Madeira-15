@@ -93,6 +93,13 @@ runs:
         name: ci-fex
         path: /Users/runner/work/Madeira/Madeira/app/Madeira
 
+    - name: Download Wine PE farm
+      if: inputs.mode == 'split' && inputs.app_only != 'true'
+      uses: actions/download-artifact@v4
+      with:
+        name: ci-wine-pe
+        path: /Users/runner/work/Madeira/Madeira/app/Madeira
+
     - name: Download Wine
       if: inputs.mode == 'split' && inputs.app_only != 'true'
       uses: actions/download-artifact@v4
@@ -119,8 +126,8 @@ runs:
       shell: bash
       working-directory: /Users/runner/work/Madeira/Madeira
       run: |
-        for dll in d3d11 d3d9; do
-          touch "app/Madeira/arm64ec-windows/$dll.dll"
+        for dir in app/Madeira/arm64ec-windows app/Madeira/aarch64-windows app/Madeira/vulkan/arm64ec-windows; do
+          [ -d "$dir" ] && find "$dir" -type f -exec touch {} +
         done
 
     - name: Fingerprint the staged native libraries

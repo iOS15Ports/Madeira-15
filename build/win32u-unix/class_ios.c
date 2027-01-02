@@ -48,16 +48,6 @@ SYSTEM_BASIC_INFORMATION system_info;
 #define MAX_WINPROCS  4096
 #define WINPROC_PROC16  ((void *)1)  /* placeholder for 16-bit window procs */
 
-/* Madeira: bundled pre-11.22 user32.dll passes a 3-pointer struct client_menu_name*
- * (on the stack for RegisterClassEx/UnregisterClass, NULL for GetClassInfoEx),
- * whereas Wine 11.22 passes an opaque client_menu_name* / client_menu_name**. */
-struct ios_legacy_menu_name
-{
-    char           *nameA;
-    WCHAR          *nameW;
-    UNICODE_STRING *nameUS;
-};
-
 typedef struct tagCLASS
 {
     struct list  entry;         /* Entry in class list */
@@ -65,7 +55,6 @@ typedef struct tagCLASS
     HICON        icon_internal; /* internal small icon, derived from hIcon */
     DWORD        pid;           /* process that registered it; class_list is shared by all of them */
     const shared_object_t *shared; /* class object in session shared memory */
-    struct ios_legacy_menu_name legacy_menu_name;
 } CLASS;
 
 /* Built-in class descriptor */
@@ -998,8 +987,6 @@ ATOM WINAPI NtUserRegisterClassExWOW( const WNDCLASSEXW *wc, UNICODE_STRING *nam
         WARN("Win extra bytes %d is > 40\n", wc->cbWndExtra );
 
     if (!(class = calloc( 1, sizeof(*class) ))) return 0;
-    if (menu_name)
-        class->legacy_menu_name = *(const struct ios_legacy_menu_name *)menu_name;
 
     /* Other non-null values must be set by caller */
     icon_internal = wc->hIconSm ? 0 : create_small_icon( wc->hIcon );
@@ -1090,6 +1077,7 @@ BOOL WINAPI NtUserUnregisterClass( UNICODE_STRING *name, HINSTANCE instance, str
         wine_server_call_err( req );
         class = wine_server_get_ptr( reply->client_ptr );
         background = wine_server_ptr_handle( reply->background );
+        *menu_name = wine_server_get_ptr( reply->menu_name );
     }
     SERVER_END_REQ;
     if (!class)
@@ -1099,9 +1087,6 @@ BOOL WINAPI NtUserUnregisterClass( UNICODE_STRING *name, HINSTANCE instance, str
     }
 
     TRACE( "%p\n", class );
-
-    if (menu_name)
-        *(struct ios_legacy_menu_name *)menu_name = class->legacy_menu_name;
 
     if (class->dce) free_dce( class->dce, 0, &drawables );
     list_remove( &class->entry );
@@ -1145,10 +1130,9 @@ ATOM WINAPI NtUserGetClassInfoEx( HINSTANCE instance, UNICODE_STRING *name, WNDC
             wc->hIconSm       = wine_server_ptr_handle( class_shm->info.icon_small );
             wc->hCursor       = wine_server_ptr_handle( class_shm->info.cursor );
             wc->hbrBackground = wine_server_ptr_handle( class_shm->info.background );
-            wc->lpszMenuName  = ansi ? (const WCHAR *)class->legacy_menu_name.nameA : class->legacy_menu_name.nameW;
+            wc->lpszMenuName  = wine_server_get_ptr( class_shm->info.menu_name );
             wc->lpszClassName = name->Buffer;
-            if (menu_name)
-                *menu_name    = (struct client_menu_name *)wc->lpszMenuName;
+            *menu_name        = wine_server_get_ptr( class_shm->info.menu_name );
         }
         atom = class_shm->info.atom;
     }

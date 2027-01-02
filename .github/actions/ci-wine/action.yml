@@ -74,6 +74,40 @@ runs:
           app/Madeira/libwin32u_unix.a
         key: ${{ steps.wine-cache.outputs.cache-primary-key }}
 
+    - name: Restore rebuilt Wine 11.22 PE farm (staged Wine-owned DLLs only)
+      id: wine-pe-farm-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: build/wine-pe/stage
+        key: wine-pe-farm-v1-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-pe/build-wine-farm.sh', 'build/wine-pe/build-modules.sh', 'build/windows-runtime/targets.py', 'tools/build/runtime-components.json') }}
+
+    - name: Build Wine 11.22 PE farm (arm64ec-windows, aarch64-windows, vulkan)
+      if: steps.wine-pe-farm-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        mkdir -p ci-logs
+        brew install bison flex || true
+        bash build/wine-pe/build-wine-farm.sh > >(tee ci-logs/wine-pe-farm.log) 2>&1
+
+    - name: Save rebuilt Wine 11.22 PE farm
+      if: success() && steps.wine-pe-farm-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: build/wine-pe/stage
+        key: ${{ steps.wine-pe-farm-cache.outputs.cache-primary-key }}
+
+    - name: Apply staged Wine 11.22 PE farm into app/Madeira (preserving DXMT/FEX/custom owners)
+      shell: bash
+      working-directory: /Users/runner/work/Madeira/Madeira
+      run: |
+        for sub in arm64ec-windows aarch64-windows vulkan/arm64ec-windows; do
+          if [ -d "build/wine-pe/stage/$sub" ]; then
+            mkdir -p "app/Madeira/$sub"
+            cp -p build/wine-pe/stage/"$sub"/* "app/Madeira/$sub/"
+          fi
+        done
+
     - name: Restore the arm64ec PE ntdll
       id: wine-pe-ntdll-cache
       uses: actions/cache/restore@v4
@@ -154,62 +188,14 @@ runs:
           app/Madeira/arm64ec-windows/dock-notices.txt
         key: ${{ steps.dockhost-cache.outputs.cache-primary-key }}
 
-    # msmpeg2vdec: Unreal's ElectraPlayer loads it by name for H.264.
-    - name: Restore Wine dxva2 builtin
-      id: dxva2-cache
-      uses: actions/cache/restore@v4
+    - name: Upload Wine PE farm artifact
+      if: inputs.mode == 'split'
+      uses: actions/upload-artifact@v4
       with:
-        path: |
-          app/Madeira/arm64ec-windows/dxva2.dll
-          app/Madeira/arm64ec-windows/msmpeg2vdec.dll
-        key: wine-dxva2-msmpeg2vdec-v1-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
-
-    - name: Wine builtins the farm needs（dxva2, msmpeg2vdec）
-      if: steps.dxva2-cache.outputs.cache-hit != 'true'
-      shell: bash
-      working-directory: /Users/runner/work/Madeira/Madeira
-      run: |
-        mkdir -p ci-logs
-        brew install bison flex || true
-        export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
-        bash build/wine-pe/build-modules.sh dxva2 msmpeg2vdec > >(tee ci-logs/wine-modules.log) 2>&1
-
-    - name: Save Wine dxva2 builtin
-      if: success() && steps.dxva2-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: |
-          app/Madeira/arm64ec-windows/dxva2.dll
-          app/Madeira/arm64ec-windows/msmpeg2vdec.dll
-        key: ${{ steps.dxva2-cache.outputs.cache-primary-key }}
-
-    - name: Restore Wine media builtins（mfplay, msauddecmft）
-      id: media-builtins-cache
-      uses: actions/cache/restore@v4
-      with:
-        path: |
-          app/Madeira/arm64ec-windows/mfplay.dll
-          app/Madeira/arm64ec-windows/msauddecmft.dll
-        key: wine-mfplay-msauddecmft-v1-${{ runner.arch }}-${{ inputs.xcode }}-${{ inputs.winesha }}-${{ hashFiles('build/wine-pe/build-modules.sh') }}
-
-    - name: Wine media builtins（mfplay, msauddecmft）
-      if: steps.media-builtins-cache.outputs.cache-hit != 'true'
-      shell: bash
-      working-directory: /Users/runner/work/Madeira/Madeira
-      run: |
-        mkdir -p ci-logs
-        brew install bison flex || true
-        export PATH="$(brew --prefix)/opt/bison/bin:$(brew --prefix)/opt/flex/bin:$(brew --prefix)/bin:$PATH"
-        bash build/wine-pe/build-modules.sh mfplay msauddecmft > >(tee ci-logs/wine-media-modules.log) 2>&1
-
-    - name: Save Wine media builtins
-      if: success() && steps.media-builtins-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: |
-          app/Madeira/arm64ec-windows/mfplay.dll
-          app/Madeira/arm64ec-windows/msauddecmft.dll
-        key: ${{ steps.media-builtins-cache.outputs.cache-primary-key }}
+        name: ci-wine-pe
+        path: build/wine-pe/stage/
+        if-no-files-found: ignore
+        retention-days: 1
 
     - name: Upload Wine artifacts
       if: inputs.mode == 'split'
@@ -222,10 +208,14 @@ runs:
           app/Madeira/libwin32u_unix.a
           app/Madeira/arm64ec-windows/ntdll.dll
           app/Madeira/aarch64-windows/ntdll.dll
+          app/Madeira/aarch64-windows/wow64.dll
+          app/Madeira/aarch64-windows/wow64win.dll
           app/Madeira/arm64ec-windows/dockhost.exe
           app/Madeira/arm64ec-windows/dock-notices.txt
           app/Madeira/arm64ec-windows/dxva2.dll
           app/Madeira/arm64ec-windows/msmpeg2vdec.dll
+          app/Madeira/arm64ec-windows/mfplay.dll
+          app/Madeira/arm64ec-windows/msauddecmft.dll
           app/Madeira/aarch64-windows/dxva2.dll
         if-no-files-found: ignore
         retention-days: 1
