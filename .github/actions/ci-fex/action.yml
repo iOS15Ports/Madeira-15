@@ -85,9 +85,12 @@ runs:
       shell: bash
       working-directory: /Users/runner/work/Madeira/Madeira
       run: |
+        logical_fex="$(pwd)/FEX"
         real_fex="$(cd FEX && pwd -P)"
         for bd in FEX/build-ios FEX/build-wow64 FEX/build-arm64ec; do
-          if [ -f "$bd/CMakeCache.txt" ] && ! grep -qFx "CMAKE_HOME_DIRECTORY:INTERNAL=${real_fex}" "$bd/CMakeCache.txt"; then
+          if [ -f "$bd/CMakeCache.txt" ] \
+             && ! grep -qFx "CMAKE_HOME_DIRECTORY:INTERNAL=${logical_fex}" "$bd/CMakeCache.txt" \
+             && ! grep -qFx "CMAKE_HOME_DIRECTORY:INTERNAL=${real_fex}" "$bd/CMakeCache.txt"; then
             echo "[ci] Clearing stale CMakeCache in $bd (repo path changed after rename)"
             rm -rf "$bd"
           fi
