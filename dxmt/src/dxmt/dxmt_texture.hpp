@@ -129,6 +129,7 @@ public:
   void *mappedMemory;
   uint64_t gpuResourceID;
   mach_port_t machPort;
+  mach_port_t machPort1 = 0;
   EncoderDepKey depkey;
 
 private:
@@ -290,7 +291,7 @@ public:
   static constexpr TextureViewKey fullView = 0;
 
   Rc<TextureAllocation> allocate(Flags<TextureAllocationFlag> flags);
-  Rc<TextureAllocation> import(mach_port_t mach_port);
+  Rc<TextureAllocation> import(mach_port_t mach_port, mach_port_t mach_port1 = 0);
 
   TextureView &view(TextureViewKey key);
   TextureView &view(TextureViewKey key, TextureAllocation *allocation);

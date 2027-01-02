@@ -27071,6 +27071,7 @@ static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t siz
             unsigned int tries0 = ios_va_scan_tries;
             unsigned int skips0 = ios_va_scan_skips;
             unsigned int below0 = ios_va_scan_below_floor;
+            unsigned int real_tries;
 
             ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask );
 #ifdef WINE_IOS
@@ -27084,7 +27085,9 @@ static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t siz
              * NULL. Either is the ceiling regression, so say so out loud — with
              * the geometry map_free_area actually saw, since ml117 failed with
              * tries=0 (rejected on a guard, no mmap attempted). */
-            if (!ptr || ios_va_scan_tries - tries0 >= 64)
+            real_tries = (ios_va_scan_tries - tries0) -
+                         min( ios_va_scan_tries - tries0, ios_va_scan_below_floor - below0 );
+            if (!ptr || real_tries >= 64)
             {
                 static int described;
                 char what[128];
@@ -27093,7 +27096,7 @@ static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t siz
                  * much stricter test than this probe's own 64-try "SLOW" threshold: an
                  * outright failure, or grinding on the order of a thousand attempts, is
                  * unambiguous exhaustion rather than ordinary fragmentation. */
-                if ((!ptr || ios_va_scan_tries - tries0 >= 1024) &&
+                if ((!ptr || real_tries >= 1024) &&
                     !ios_va_pressure_low_hole( ptr, ios_scan_fail_addr, ios_scan_fail_errno ))   /* [va-pressure] */
                 {
                     static int censused;

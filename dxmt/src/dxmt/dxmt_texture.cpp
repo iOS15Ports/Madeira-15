@@ -235,6 +235,8 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     plane1_info.mach_port = 0;
     ta->plane1_ = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(plane1_info)
                                                             : device_.newTexture(plane1_info);
+    if (flags.test(TextureAllocationFlag::Shared))
+      ta->machPort1 = plane1_info.mach_port;
     ta->census_bytes_ += mem_census_texture_bytes(plane1_info);
   }
   mem_census_add(MEMOWN_TEX_PRIVATE, ta->census_bytes_);
@@ -242,7 +244,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
 }
 
 Rc<TextureAllocation>
-Texture::import(mach_port_t mach_port) {
+Texture::import(mach_port_t mach_port, mach_port_t mach_port1) {
   Flags<TextureAllocationFlag> flags;
   WMTTextureInfo info;
   info.mach_port = mach_port;
@@ -264,8 +266,10 @@ Texture::import(mach_port_t mach_port) {
       plane1_info.pixel_format = WMTPixelFormatRG8Unorm;
       plane1_info.width = std::max(1u, info.width >> 1);
       plane1_info.height = std::max(1u, info.height >> 1);
-      plane1_info.mach_port = 0;
-      ta->plane1_ = device_.newTexture(plane1_info);
+      plane1_info.mach_port = mach_port1;
+      ta->plane1_ = mach_port1 ? device_.newSharedTexture(plane1_info)
+                               : device_.newTexture(plane1_info);
+      ta->machPort1 = mach_port1;
     }
     return ta;
   }

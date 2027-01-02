@@ -6460,10 +6460,12 @@ _MTLDevice_newSharedTexture(void *obj) {
     params->ret = (obj_handle_t)ret;
     info->gpu_resource_id = madeira_gpu_resource_id(ret);
 #if TARGET_OS_IOS
-    /* An iOS app cannot bootstrap-register the port, so the caller could only
-     * fail the creation (Crysis Remastered then crashed on the views it never
-     * got). Without a port DXMT keeps the texture unshared (ml866). */
-    info->mach_port = 0;
+    /* iOS cannot call bootstrap_register2, so WMTBootstrapRegister/LookUp use
+     * an in-process registry below; all Wine threads/processes share one host
+     * process on iOS. Fall back to 0 only if handle creation fails. */
+    MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
+    info->mach_port = handle ? [handle createMachPort] : 0;
+    [handle release];
 #else
     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
     info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
@@ -6478,6 +6480,82 @@ _MTLDevice_newSharedTexture(void *obj) {
 /* Private API to register a mach port with the bootstrap server */
 extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
 
+#if TARGET_OS_IOS
+/* In-process mach port registry for iOS where bootstrap_register2 is blocked
+ * by the sandbox. Every Wine process in Madeira runs inside the same host
+ * process, so cross-D3D11-device sharing (e.g. ElectraPlayer video) can pass
+ * MTLSharedTextureHandle mach ports through this table. */
+struct ios_wmt_port_entry {
+  char name[64];
+  mach_port_t port;
+};
+static pthread_mutex_t g_ios_wmt_port_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ios_wmt_port_entry *g_ios_wmt_ports = NULL;
+static size_t g_ios_wmt_port_count = 0;
+static size_t g_ios_wmt_port_cap = 0;
+
+static NTSTATUS
+_WMTBootstrapRegister(void *obj) {
+  struct unixcall_bootstrap *params = obj;
+  if (!params->name[0] || !params->mach_port)
+    return STATUS_UNSUCCESSFUL;
+  pthread_mutex_lock(&g_ios_wmt_port_lock);
+  for (size_t i = 0; i < g_ios_wmt_port_count; i++) {
+    if (strncmp(g_ios_wmt_ports[i].name, params->name, sizeof(g_ios_wmt_ports[i].name)) == 0) {
+      g_ios_wmt_ports[i].port = params->mach_port;
+      pthread_mutex_unlock(&g_ios_wmt_port_lock);
+      return STATUS_SUCCESS;
+    }
+  }
+  if (g_ios_wmt_port_count == g_ios_wmt_port_cap) {
+    if (g_ios_wmt_port_cap >= 1024) {
+      /* Evict oldest entry on cap so long multi-video sessions cannot leak
+       * unbounded mach ports in the in-process registry. */
+      static size_t s_evict = 0;
+      struct ios_wmt_port_entry *e = &g_ios_wmt_ports[s_evict++ % g_ios_wmt_port_count];
+      if (e->port) mach_port_deallocate(mach_task_self(), e->port);
+      memset(e->name, 0, sizeof(e->name));
+      strncpy(e->name, params->name, sizeof(e->name) - 1);
+      e->port = params->mach_port;
+      pthread_mutex_unlock(&g_ios_wmt_port_lock);
+      return STATUS_SUCCESS;
+    }
+    size_t next = g_ios_wmt_port_cap ? g_ios_wmt_port_cap * 2 : 64;
+    if (next > 1024) next = 1024;
+    struct ios_wmt_port_entry *nb = realloc(g_ios_wmt_ports, next * sizeof(*nb));
+    if (!nb) {
+      pthread_mutex_unlock(&g_ios_wmt_port_lock);
+      return STATUS_UNSUCCESSFUL;
+    }
+    g_ios_wmt_ports = nb;
+    g_ios_wmt_port_cap = next;
+  }
+  struct ios_wmt_port_entry *e = &g_ios_wmt_ports[g_ios_wmt_port_count++];
+  memset(e->name, 0, sizeof(e->name));
+  strncpy(e->name, params->name, sizeof(e->name) - 1);
+  e->port = params->mach_port;
+  pthread_mutex_unlock(&g_ios_wmt_port_lock);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_WMTBootstrapLookUp(void *obj) {
+  struct unixcall_bootstrap *params = obj;
+  mach_port_t rp = 0;
+  pthread_mutex_lock(&g_ios_wmt_port_lock);
+  for (size_t i = 0; i < g_ios_wmt_port_count; i++) {
+    if (strncmp(g_ios_wmt_ports[i].name, params->name, sizeof(g_ios_wmt_ports[i].name)) == 0) {
+      rp = g_ios_wmt_ports[i].port;
+      break;
+    }
+  }
+  if (rp)
+    mach_port_mod_refs(mach_task_self(), rp, MACH_PORT_RIGHT_SEND, 1);
+  pthread_mutex_unlock(&g_ios_wmt_port_lock);
+  params->mach_port = rp;
+  return rp ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+#else
 static NTSTATUS
 _WMTBootstrapRegister(void *obj) {
   struct unixcall_bootstrap *params = obj;
@@ -6504,6 +6582,7 @@ _WMTBootstrapLookUp(void *obj) {
   params->mach_port = rp;
   return ret;
 }
+#endif
 
 @protocol MTLDeviceSPI <MTLDevice>
 
