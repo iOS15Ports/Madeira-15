@@ -19,7 +19,7 @@ enum BCDLaunch {
     static func applyExtras(avx: Bool, wineVCRT: Bool, nvidia: Bool, olderNvidia: Bool = false, card: GPUCard? = nil,
                             profile: GameProfile?) {
         if avx { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
-        applyJapanese(false)   // applyLibrary turns it on for a game that has it
+        applyCodepage(nil, japanese: false)   // applyLibrary turns it on for a game that has it
         if wineVCRT { setenv("MADEIRA_WINE_VCRT", "1", 1) } else { unsetenv("MADEIRA_WINE_VCRT") }
         var dxmtExtra: [String] = []
         if nvidia {
