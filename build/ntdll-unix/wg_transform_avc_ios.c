@@ -860,6 +860,7 @@ static void avc_audio_unit( struct avc_transform *t, const BYTE *data, UINT32 si
             }
         }
     t->pcm_len += bytes;
+    t->pictures++;
 }
 
 static void avc_audio_push( struct avc_transform *t, const BYTE *data, size_t size )
