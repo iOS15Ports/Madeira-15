@@ -1,5 +1,6 @@
 #include <memory>
 #include <atomic>
+#include "util_env.hpp"
 #include "Metal.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_format.hpp"
@@ -8,9 +9,26 @@
 #include <mutex>
 #include "dxmt_mem_census.hpp"
 #include "dxmt_bcn.hpp"
+#include "dxmt_astc.hpp"
+#include "thread.hpp"
+#include <chrono>
+#include <vector>
 #include "util_madeira_switch.hpp"
 
 namespace dxmt {
+
+/* The macros below flush and `continue` when something is full: that has to run
+ * the block again, so it is a loop, not a do/while(0) (which `continue` leaves,
+ * dropping the upload). Three tries: one after a flush, one more after the zero
+ * buffer was let go; a buffer that cannot be made at all must not loop forever. */
+#define INIT_RETRY for (unsigned attempt = 0; attempt < initAttempts(); attempt++)
+
+/* env.MADEIRA_DXMT_INIT_RETRY = 0: one try, as before. */
+static unsigned
+initAttempts() {
+  static const unsigned attempts = env::getEnvVar("MADEIRA_DXMT_INIT_RETRY") != "0" ? 3 : 1;
+  return attempts;
+}
 
 #define ALLOC_BLIT(type, cmd)                                                                                          \
   type *cmd = nullptr;                                                                                                 \
@@ -64,13 +82,13 @@ ResourceInitializer::~ResourceInitializer() {
   free(cpu_command_heap);
 }
 
-static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f);   /* ml1251: defined below */
+uint32_t bc_fill_texel_size(enum WMTPixelFormat f);   /* ml1251: defined below */
 
 uint64_t
 ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uint64_t length) {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  INIT_RETRY {
     RETAIN(buffer);
     ALLOC_BLIT(wmtcmd_blit_fillbuffer, fill);
     fill->type = WMTBlitCommandFillBuffer;
@@ -78,8 +96,8 @@ ResourceInitializer::initWithZero(BufferAllocation *buffer, uint64_t offset, uin
     fill->offset = offset;
     fill->length = length;
     fill->value = 0;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -92,7 +110,7 @@ ResourceInitializer::initDepthStencilWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -115,8 +133,8 @@ ResourceInitializer::initDepthStencilWithZero(
       info->stencil.slice = slice;
       info->stencil.level = level;
     }
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -129,7 +147,7 @@ ResourceInitializer::initRenderTargetWithZero(
   auto height_sub = std::max(1u, texture->height() >> level);
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
     ALLOC_CLEAR(info);
 
@@ -142,8 +160,8 @@ ResourceInitializer::initRenderTargetWithZero(
     info->colors[0].store_action = WMTStoreActionStore;
     info->colors[0].slice = slice;
     info->colors[0].level = level;
-
-  } while (0);
+    break;
+  }
 
   return current_seq_id_;
 }
@@ -188,6 +206,13 @@ ResourceInitializer::initWithZero(
 
   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
   size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
+  if (texture->astcStorage()) {
+    /* dxmt-bc-astc: sixteen zero bytes are not a valid ASTC block (samples as
+     * magenta). Upload what an all-zero BC level decodes to instead. */
+    const size_t pitch = (size_t)((width_sub + 3) / 4) * texel_size;
+    std::vector<uint8_t> zero_blocks(pitch * ((height_sub + 3) / 4), 0);
+    return initWithData(texture, allocation, slice, level, zero_blocks.data(), pitch, zero_blocks.size());
+  }
   /* ml1251: on a GPU without BC the Metal texture is PHYSICALLY uncompressed
    * (remap_unsupported_bc), so the zero fill must be laid out in that format,
    * exactly as initWithData does for real data. With the BC layout a BC3
@@ -207,7 +232,7 @@ ResourceInitializer::initWithZero(
 
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
-  do {
+  INIT_RETRY {
     ALLOC_ZERO(zero, total_bytes_needed);
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
@@ -222,15 +247,15 @@ ResourceInitializer::initWithZero(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   if (texture->isNV12()) {
     uint32_t uv_w = std::max(1u, width_sub >> 1);
     uint32_t uv_h = std::max(1u, (height_sub + 1) >> 1);
     size_t uv_bpr = (size_t)uv_w * 2;
     size_t uv_bytes = uv_bpr * uv_h;
-    do {
+    INIT_RETRY {
       ALLOC_ZERO(zero_uv, uv_bytes);
       RETAIN(allocation);
       ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
@@ -245,7 +270,8 @@ ResourceInitializer::initWithZero(
       copy_uv->slice = slice;
       copy_uv->level = level;
       copy_uv->origin = {0, 0, 0};
-    } while (0);
+      break;
+    }
   }
 
   return current_seq_id_;
@@ -418,7 +444,7 @@ void bc_decode_image_half(const uint8_t *src, size_t src_pitch, uint8_t *dst, ui
  * what does one physical texel cost. Mirrors remap_unsupported_bc() in
  * winemetal_unix.c -- BC4->R8, BC5->RG8, BC7->RGBA8, BC6H->RGBA16F. BC1/BC3
  * also remap to RGBA8 but they DO decode, so they never reach here. */
-static inline bool bc_is_unsupported_src(enum WMTPixelFormat f) {
+bool bc_is_unsupported_src(enum WMTPixelFormat f) {
   /* Test the SOURCE format: texture->pixelFormat() is still the BC format here
    * (remap_unsupported_bc runs later, when the MTLTexture is created), which is
    * exactly why bc_decode_kind can match on BC1/BC3 at all. */
@@ -432,7 +458,7 @@ static inline bool bc_is_unsupported_src(enum WMTPixelFormat f) {
 
 /* Physical texel size AFTER remap_unsupported_bc: BC4->R8, BC5->RG8,
  * BC6H->RGBA16F, BC7/BC2->RGBA8. */
-static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
+uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
   switch (f) {
   case WMTPixelFormatBC4_RUnorm:  case WMTPixelFormatBC4_RSnorm:    return 1;
   case WMTPixelFormatBC5_RGUnorm: case WMTPixelFormatBC5_RGSnorm:   return 2;
@@ -443,7 +469,7 @@ static inline uint32_t bc_fill_texel_size(enum WMTPixelFormat f) {
 
 /* Deterministic, obviously-synthetic, and different per format so the screen
  * names the culprit. Varies slightly per mip so mip selection is visible too. */
-static void bc_fill_pattern(enum WMTPixelFormat f, uint8_t *dst, uint32_t w, uint32_t h, uint32_t level) {
+void bc_fill_pattern(enum WMTPixelFormat f, uint8_t *dst, uint32_t w, uint32_t h, uint32_t level) {
   const uint32_t cell = 16u >> (level > 3 ? 3 : level);
   for (uint32_t y = 0; y < h; y++) {
     for (uint32_t x = 0; x < w; x++) {
@@ -494,6 +520,82 @@ int bc_decode_kind(enum WMTPixelFormat f) {
 }
 
 /* ===================== end ml654 BC1/BC3 -> RGBA8 DECODE ==================== */
+
+/* ===================== MADEIRA (dxmt-bc-astc, upstream 049b03b1/0034) =======
+ * Opt-in via env.MADEIRA_DXMT_BC_ASTC = 1 (default 0). */
+bool bc_astc_requested() {
+  static const bool on = [] {
+    const std::string v = env::getEnvVar("MADEIRA_DXMT_BC_ASTC");
+    const bool set = !v.empty() && v != "0";
+    if (set)
+      ERR("[bc-astc] on: BC1/BC2/BC3/BC7 textures are stored as ASTC 4x4 on a GPU without BC "
+          "(off: env.MADEIRA_DXMT_BC_ASTC = 0)");
+    return set;
+  }();
+  return on;
+}
+
+static void bc_to_astc_rows(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t bx_n,
+                            uint32_t by0, uint32_t by1, int kind) {
+  const uint32_t blk_bytes = bcn_block_bytes(kind);
+  uint8_t px[64];
+  for (uint32_t by = by0; by < by1; by++) {
+    const uint8_t *b = src + (size_t)by * src_pitch;
+    uint8_t *o = dst + (size_t)by * bx_n * 16;
+    for (uint32_t bx = 0; bx < bx_n; bx++, b += blk_bytes, o += 16) {
+      if (kind == 1) {
+        if (astc::encode_color_direct(b, true, 255, o))
+          continue;
+        bcn_bc1_block(b, px, /*punchthrough=*/true);
+      } else if (kind == 7) {
+        bcn_bc7_block(b, px);
+      } else {
+        if (kind == 3)
+          bcn_bc3_block(b, px);
+        else
+          bcn_bc2_block(b, px);
+        bool flat = true;
+        for (int t = 1; t < 16 && flat; t++)
+          flat = px[4 * t + 3] == px[3];
+        if (flat && astc::encode_color_direct(b + 8, false, px[3], o))
+          continue;
+      }
+      astc::encode_texels(px, o);
+    }
+  }
+}
+
+void bc_to_astc_image(const uint8_t *src, size_t src_pitch, uint8_t *dst, uint32_t width,
+                      uint32_t height, int kind) {
+  const uint32_t bx_n = (width + 3) / 4, by_n = (height + 3) / 4;
+  const uint64_t blocks = (uint64_t)bx_n * by_n;
+  static std::atomic<uint64_t> s_blocks{0}, s_ns{0}, s_images{0};
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t per_thread = kind == 1 ? 65536 : 4096;
+  const uint32_t helpers = (uint32_t)std::min<uint64_t>(3, blocks / per_thread);
+  if (!helpers) {
+    bc_to_astc_rows(src, src_pitch, dst, bx_n, 0, by_n, kind);
+  } else {
+    std::atomic<uint32_t> next{0};
+    auto work = [&] {
+      for (uint32_t r; (r = next.fetch_add(8, std::memory_order_relaxed)) < by_n;)
+        bc_to_astc_rows(src, src_pitch, dst, bx_n, r, std::min(r + 8, by_n), kind);
+    };
+    dxmt::thread pool[3];
+    for (uint32_t i = 0; i < helpers; i++)
+      pool[i] = dxmt::thread([&work] { work(); });
+    work();
+    for (uint32_t i = 0; i < helpers; i++)
+      pool[i].join();
+  }
+  s_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+  s_blocks += blocks;
+  const uint64_t n = ++s_images;
+  if (n == 1 || (n & 511) == 0)
+    ERR("[bc-astc] ", n, " levels, ", (s_blocks.load() * 16) >> 20, " MB as ASTC (", (s_blocks.load() * 64) >> 20,
+        " MB as RGBA8), ", s_ns.load() / 1000000, " ms spent");
+}
+/* ===================== end MADEIRA (dxmt-bc-astc) ============================ */
 
 uint64_t
 ResourceInitializer::initWithData(
@@ -586,7 +688,21 @@ ResourceInitializer::initWithData(
   }
 
   const int bc_kind = bc_decode_kind(texture->pixelFormat());
-  if (bc_kind && !is_3d_tex && !device_.supportsBCTextureCompression()) {
+  if (bc_kind && texture->astcStorage()) {
+    /* dxmt-bc-astc: same block grid as the source, 16 bytes a block. */
+    const size_t blocks_w = (width_sub + 3) / 4;
+    const size_t out_bytes = blocks_w * ((height_sub + 3) / 4) * 16;
+    decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
+    if (!decoded) {
+      ERR("[bc-astc] out of memory for ", width_sub, "x", height_sub, ", upload skipped");
+      return 0;
+    }
+    bc_to_astc_image((const uint8_t *)data, row_pitch, decoded.get(), width_sub, height_sub, bc_kind);
+    data = decoded.get();
+    texel_size = 16;                   /* bytes a block, block_size stays 4 */
+    row_pitch = blocks_w * 16;
+    depth_pitch = out_bytes;
+  } else if (bc_kind && !is_3d_tex && !device_.supportsBCTextureCompression()) {
     const uint32_t out_texel = bc_decode_texel_size(bc_kind);
     const size_t out_bytes = (size_t)width_sub * height_sub * out_texel;
     decoded.reset(new (std::nothrow) uint8_t[out_bytes]);
@@ -660,10 +776,10 @@ ResourceInitializer::initWithData(
   if (upload_bytes_since_flush_ &&
       upload_bytes_since_flush_ + total_bytes_needed > kResourceInitializerFlushThreshold)
     flushInternal();
-  do {
+  INIT_RETRY {
     RETAIN(allocation);
-    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
+    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
 
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (bytes_per_row_increment != bytes_per_row_needed) {
@@ -691,8 +807,8 @@ ResourceInitializer::initWithData(
     copy->slice = slice;
     copy->level = level;
     copy->origin = {0, 0, 0};
-
-  } while (0);
+    break;
+  }
 
   if (texture->isNV12()) {
     uint32_t uv_w = std::max(1u, width_sub >> 1);
@@ -703,7 +819,7 @@ ResourceInitializer::initWithData(
     if (upload_bytes_since_flush_ &&
         upload_bytes_since_flush_ + uv_total_bytes > kResourceInitializerFlushThreshold)
       flushInternal();
-    do {
+    INIT_RETRY {
       RETAIN(allocation);
       ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy_uv);
       ALLOC_GPU(temp_uv, uv_total_bytes);
@@ -728,7 +844,8 @@ ResourceInitializer::initWithData(
       copy_uv->slice = slice;
       copy_uv->level = level;
       copy_uv->origin = {0, 0, 0};
-    } while (0);
+      break;
+    }
   }
 
   return current_seq_id_;
@@ -746,6 +863,29 @@ ResourceInitializer::flushInternal() {
   reset();
   cached_coherent_seq_id = upload_queue_event_.signaledValue();
   gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
+  if (madeiraRingTrim()) {
+    /* The command buffer just committed holds its own reference. */
+    if (zero_buffer_size_ > kMadeiraTrimZeroBuffer) {
+      mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
+      zero_buffer_census_ = 0;
+      zero_buffer_size_ = 0;
+      zero_buffer_ = nullptr;
+    }
+    if (gpu_command_heap_allocator.total_bytes() > kMadeiraTrimUploadsInFlight) {
+      /* A loading screen decodes faster than the GPU copies. This queue waits for
+       * nothing else, so what is committed on it always completes. */
+      static std::atomic<unsigned> n{0};
+      const unsigned i = ++n;
+      const auto t0 = std::chrono::steady_clock::now();
+      upload_queue_event_.waitUntilSignaledValue(seq_id, 1000);
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+      if (i <= 4 || (i & 255) == 0)
+        WARN("[ring-trim] #", i, " waited ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+             " ms for uploads, ", gpu_command_heap_allocator.total_bytes() >> 20, " MB of upload blocks left");
+    }
+  }
   return seq_id;
 }
 
@@ -754,6 +894,11 @@ ResourceInitializer::flushToWait() {
   std::lock_guard<dxmt::mutex> lock(mutex_);
 
   if (idle()) {
+    if (madeiraRingTrim()) {
+      if (cached_coherent_seq_id != current_seq_id_ - 1)
+        cached_coherent_seq_id = upload_queue_event_.signaledValue();
+      gpu_command_heap_allocator.free_finished_blocks(cached_coherent_seq_id);
+    }
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
     if (cached_coherent_seq_id == current_seq_id_ - 1)
       return 0;
@@ -823,15 +968,8 @@ ResourceInitializer::retainAllocation(Allocation *allocation) {
 WMT::Buffer
 ResourceInitializer::allocateZeroBuffer(size_t size) {
   if (zero_buffer_size_ < size) {
-    if (zero_buffer_size_) {
-      flushInternal(); // keep a reference of old zero buffer
-      zero_buffer_size_ = 0;
-      return {};
-    }
-
-    wmtcmd_blit_fillbuffer *fill = nullptr;
-    if (!allocateBlit(&fill)) {
-      return {};
+    if (!idle() && zero_buffer_size_) {
+      flushInternal(); // commit prior commands referencing old zero_buffer_
     }
 
     /* MADEIRA (ml1490): with DXMT_ZERO_BUFFER_POW2, grow to the next power of
@@ -863,8 +1001,22 @@ ResourceInitializer::allocateZeroBuffer(size_t size) {
     if (zero_buffer_census_)
       mem_census_sub(MEMOWN_INIT_UPLOAD, zero_buffer_census_);
     zero_buffer_ = device_.newBuffer(buffer_info);
+    if (!zero_buffer_) {
+      zero_buffer_census_ = 0;
+      zero_buffer_size_ = 0;
+      return {};
+    }
     mem_census_add(MEMOWN_INIT_UPLOAD, buffer_info.length);  /* ml677 */
     zero_buffer_census_ = buffer_info.length;
+    zero_buffer_size_ = 0;
+
+    wmtcmd_blit_fillbuffer *fill = nullptr;
+    if (!allocateBlit(&fill)) {
+      flushInternal();
+      if (!allocateBlit(&fill))
+        return {};
+    }
+
     zero_buffer_size_ = length;
 
     fill->type = WMTBlitCommandFillBuffer;

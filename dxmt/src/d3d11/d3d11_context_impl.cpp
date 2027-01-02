@@ -10,6 +10,7 @@ since it is for internal use only
 #include "config/config.hpp"   /* ml869 */
 #include <deque>   /* ml1256 */
 #include <string>
+#include <cmath>
 #include "d3d11_annotation.hpp"
 #include "d3d11_context.hpp"
 #include "d3d11_device_child.hpp"
@@ -468,6 +469,15 @@ public:
     SrcBox.bottom = std::min(SrcBox.bottom, Src.Height);
     SrcBox.back = std::min(SrcBox.back, Src.Depth);
 
+    /* Upstream 64751858 (0065-dxmt-bc-copy-clamp): clamp BC box to virtual dst
+     * dimensions when D3D11 passes whole 4x4 blocks into non-multiple-of-4 mips. */
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) && (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
+      if (DstX + SrcBox.right - SrcBox.left <= align(Dst.Width, 4u))
+        SrcBox.right = std::min(SrcBox.right, SrcBox.left + Dst.Width - DstX);
+      if (DstY + SrcBox.bottom - SrcBox.top <= align(Dst.Height, 4u))
+        SrcBox.bottom = std::min(SrcBox.bottom, SrcBox.top + Dst.Height - DstY);
+    }
+
     if ((DstFormat.Flag & MTL_DXGI_FORMAT_BC) == (SrcFormat.Flag & MTL_DXGI_FORMAT_BC)) {
       // Discard, if the copy overflow
       if ((DstX + SrcBox.right - SrcBox.left) > Dst.Width)
@@ -506,6 +516,9 @@ public:
       DstFormat(Dst_.FormatDescription) {
 
     if (DstFormat.PixelFormat == WMTPixelFormatInvalid || DstFormat.BytesPerTexel == 0)
+      return;
+    // madeira [ds-staging]: a depth-stencil format still takes no update from the CPU
+    if ((DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) && !(DstFormat.Flag & MTL_DXGI_FORMAT_TYPELESS))
       return;
 
     switch (Dst_.Dimension) {
@@ -874,6 +887,11 @@ public:
   void
   STDMETHODCALLTYPE
   ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) override {
+/* dxmt-buffer-rtv-empty: ported from BCD 0.1.1023 tools/patch-dxmt-buffer-rtv.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+    /* madeira-bcd: render target views on a buffer. A null view is ignored, as in DXVK (it was dereferenced). */
+    if (!pRenderTargetView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearRenderTargetView(static_cast<D3D11RenderTargetView *>(pRenderTargetView), ColorRGBA);
@@ -882,6 +900,10 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4]) override {
+    /* Upstream 64751858 (0073-dxmt-null-view-clear): null view clear is a no-op. */
+    if (!pUnorderedAccessView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewUint(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -952,6 +974,9 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4]) override {
+    if (!pUnorderedAccessView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearUnorderedAccessViewFloat(static_cast<D3D11UnorderedAccessView *>(pUnorderedAccessView), Values);
@@ -1009,6 +1034,9 @@ public:
   STDMETHODCALLTYPE
   ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
       override {
+    if (!pDepthStencilView)
+      return;
+
     std::lock_guard<mutex_t> lock(mutex);
 
     ClearDepthStencilView(static_cast<D3D11DepthStencilView*>(pDepthStencilView), ClearFlags, Depth, Stencil);
@@ -1422,10 +1450,24 @@ public:
         //   buffer->didModifyRange(NS::Range::Make(copy_offset, copy_len));
         //   return;
         // }
+/* dxmt-update-subresource-staging: ported from BCD 0.1.1023 tools/patch-dxmt-update-subresource-staging.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+        /* madeira-bcd: UpdateSubresource on a staging buffer (night round 2026-11-11, FIFA 23: HPM5D7, KAXT96). Direct3D 11 drops an
+         * update of a resource the GPU cannot reach (Wine's wined3d: "Resource %p is not GPU accessible"). StagingBuffer::buffer() is an
+         * empty Rc (d3d11_resource_staging.cpp); the encoder lambda below dereferenced it on the encode thread (d3d11.dll+0x98818,
+         * `ldr x19,[x8,#8]` with x8 = 0) and the process died with c0000005. A call with a Metal buffer behind it is unchanged. */
+        auto dst_rc = bindable->buffer();
+        static const bool staging_skip_on = env::getEnvVar("DXMT_UPDATE_SUBRESOURCE_STAGING") == "1";   /* off unless 1 */
+        if (!dst_rc && staging_skip_on) {
+          static std::atomic<unsigned> skipped{0};
+          unsigned n = ++skipped;
+          if (n <= 8 || !(n & (n - 1)))
+            ERR("[update-subresource-staging] skipped #", n, ": the destination buffer has no Metal buffer (a STAGING buffer)");
+          return;
+        }
         auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
         staging_buffer.updateContents(offset, pSrcData, copy_len);
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
-        EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
+        EmitOP([staging_buffer, offset, dst = std::move(dst_rc), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
           auto &cmd = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
           cmd.type = WMTBlitCommandCopyFromBufferToBuffer;
@@ -2774,7 +2816,8 @@ public:
 
   bool
   ValidateSetRenderTargets(
-      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView
+      UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView,
+      bool *pTooLarge = nullptr
   ) {
     MTL_RENDER_PASS_ATTACHMENT_DESC *ref = nullptr;
 
@@ -2803,8 +2846,11 @@ public:
               return false;
           }
           // TODO: check all RTVs have the same size
-          if (width < props.Width || height < props.Height)
+          if (width < props.Width || height < props.Height) {
+            if (pTooLarge)
+              *pTooLarge = true;
             return false;
+          }
           // render_target_array_length will be 1 only if all render targets are array
           render_target_array_length = std::min(render_target_array_length, props.RenderTargetArrayLength);
           width = std::min(width, props.Width);
@@ -2840,9 +2886,26 @@ public:
     bool should_invalidate_pass = false;
 
     if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) {
-      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView)) {
-        WARN("OMSetRenderTargets: invalid render targets");
-        return;
+      bool too_large = false;
+      ID3D11DepthStencilView *pLeftOut = nullptr;
+      if (!ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, pDepthStencilView, &too_large)) {
+        // madeira [dxmt-rt-over-depth]: a render target larger than the depth buffer is a pass Windows draws
+        // (Black Ops III's upscaling pass, found by Siliconium). Metal needs every attachment to cover the pass,
+        // so it is drawn without the depth buffer instead of into the targets bound before.
+        // env.MADEIRA_D3D11_RT_OVER_DEPTH = 1; unset/0: refused as before, and the log says so.
+        static const bool rt_over_depth = env::getEnvVar("MADEIRA_D3D11_RT_OVER_DEPTH") == "1";
+        static std::atomic<unsigned> seen = {0};
+        const bool fits = too_large && pDepthStencilView && ValidateSetRenderTargets(NumRTVs, ppRenderTargetViews, nullptr);
+        if (fits && seen.fetch_add(1, std::memory_order_relaxed) < 4)
+          ERR("[rt-over-depth] a render target is larger than the depth buffer: ",
+              rt_over_depth ? "drawn without the depth buffer" : "refused (env.MADEIRA_D3D11_RT_OVER_DEPTH = 1 draws it)");
+        if (fits && rt_over_depth) {
+          pLeftOut = pDepthStencilView;
+          pDepthStencilView = nullptr;
+        } else {
+          WARN("OMSetRenderTargets: invalid render targets");
+          return;
+        }
       }
       auto &BoundRTVs = state_.OutputMerger.RTVs;
       constexpr unsigned RTVSlotCount = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
@@ -2873,6 +2936,7 @@ public:
         }
         state_.OutputMerger.DSV = nullptr;
       }
+      state_.OutputMerger.DSVLeftOut = static_cast<D3D11DepthStencilView *>(pLeftOut);
     }
 
     if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
@@ -2904,6 +2968,8 @@ public:
     if (ppDepthStencilView) {
       if (state_.OutputMerger.DSV) {
         state_.OutputMerger.DSV->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
+      } else if (state_.OutputMerger.DSVLeftOut) {
+        state_.OutputMerger.DSVLeftOut->QueryInterface(IID_PPV_ARGS(ppDepthStencilView));
       } else {
         *ppDepthStencilView = nullptr;
       }
@@ -3069,6 +3135,19 @@ public:
       state_.Rasterizer.viewports[i] = pViewports[i];
     }
     dirty_state.set(DirtyState::Viewport);
+    if (unlikely(uav_only_width_) && UAVOnlySizeFix()) {
+      uint32_t width, height;
+      GetUAVOnlySize(width, height);
+      if (width > uav_only_width_ || height > uav_only_height_) {
+        // the pass is too small for these viewports: the next draw starts another one
+        uav_only_width_ = uav_only_height_ = 0;
+        if (cmdbuf_state == CommandBufferState::RenderEncoderActive ||
+            cmdbuf_state == CommandBufferState::RenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady ||
+            cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
+          InvalidateCurrentPass(true);
+      }
+    }
     IMTLD3D11RasterizerState *current_rs =
         state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
     if (!current_rs->IsScissorEnabled()) {
@@ -3437,6 +3516,10 @@ public:
       UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
       const UINT *pNumConstants
   ) {
+    // madeira [cb-full-range]: a call without a range binds the whole buffer, also when the same buffer is in the slot with
+    // a range from *SetConstantBuffers1. env.MADEIRA_DXMT_CB_FULL_RANGE = 0: the old range stays, as before.
+    static const bool cb_full_range = env::getEnvVar("MADEIRA_DXMT_CB_FULL_RANGE") != "0";
+
     std::lock_guard<mutex_t> lock(mutex);
 
     auto &ShaderStage = state_.ShaderStages[Stage];
@@ -3460,8 +3543,20 @@ public:
             ShaderStage.ConstantBuffers.set_dirty(slot);
             entry.NumConstants = pNumConstants[slot - StartSlot];
           }
+          if (pFirstConstant) {
+            entry.Ranged = true;
+          } else if (entry.Ranged && cb_full_range) {
+            D3D11_BUFFER_DESC desc;
+            pConstantBuffer->GetDesc(&desc);
+            entry.Ranged = false;
+            entry.FirstConstant = 0;
+            entry.NumConstants = desc.ByteWidth >> 4;
+            ShaderStage.ConstantBuffers.set_dirty(slot);
+            EmitST([=](ArgumentEncodingContext &enc) mutable { enc.bindConstantBufferOffset<Stage>(slot, 0); });
+          }
           continue;
         }
+        entry.Ranged = pFirstConstant != nullptr;
         entry.FirstConstant = pFirstConstant ? pFirstConstant[slot - StartSlot] : 0;
         if (pNumConstants) {
           entry.NumConstants = pNumConstants[slot - StartSlot];
@@ -3792,6 +3887,15 @@ public:
 
 #pragma region CopyResource
 
+  /* madeira [bc-staging-copy]: a STAGING texture in a block-compressed format holds rows of 4x4 blocks, so a place in it is
+   * counted in blocks. A copy into one at another place than 0,0 landed four times too far, past the end of the memory, and
+   * a copy between two was not done. env.MADEIRA_DXMT_BC_STAGING_COPY = 0: as before. */
+  static uint32_t
+  BCStagingBlock(const MTL_DXGI_FORMAT_DESC &format) {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_BC_STAGING_COPY") != "0";
+    return on && (format.Flag & MTL_DXGI_FORMAT_BC) ? 4 : 1;
+  }
+
   void
   CopyBuffer(
       ID3D11Buffer *pDstResource, uint32_t DstSubresource, uint32_t DstX, uint32_t DstY, uint32_t DstZ,
@@ -3963,6 +4067,16 @@ public:
     return CopyTextureBitcast(std::move(cmd));
   }
 
+  /* MADEIRA (dxmt-bc-astc): copies that would need the BC bytes of a texture whose
+   * storage is ASTC. The RGBA8 storage has no BC bytes either; say so and skip. */
+  static void
+  AstcCopySkipped(const char *what) {
+    static std::atomic<uint32_t> n{0};
+    const uint32_t i = n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (i <= 4 || (i & 1023) == 0)
+      ERR("[bc-astc] copy skipped #", i, ": ", what, " (off: env.MADEIRA_DXMT_BC_ASTC = 0)");
+  }
+
   void
   CopyTextureBitcast(TextureCopyCommand &&cmd) {
     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
@@ -3974,21 +4088,22 @@ public:
                 cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, DXMT_ENCODER_RESOURCE_ACESS_READ);
           auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
-          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+          const uint32_t block = BCStagingBlock(cmd.SrcFormat);
+          if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC && block == 1) {
             ERR("copy between staging BC texture");
             return;
           }
           for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
-            for (unsigned offset_y = 0; offset_y < cmd.SrcSize.height; offset_y++) {
+            for (unsigned offset_y = 0; offset_y < (cmd.SrcSize.height + block - 1) / block; offset_y++) {
               auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
-                                (cmd.SrcOrigin.y + offset_y) * src_->bytesPerRow +
-                                cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
+                                (cmd.SrcOrigin.y / block + offset_y) * src_->bytesPerRow +
+                                cmd.SrcOrigin.x / block * cmd.SrcFormat.BytesPerTexel;
               auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
-                                (cmd.DstOrigin.y + offset_y) * dst_->bytesPerRow +
-                                cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
+                                (cmd.DstOrigin.y / block + offset_y) * dst_->bytesPerRow +
+                                cmd.DstOrigin.x / block * cmd.DstFormat.BytesPerTexel;
               auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
               cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
-              cmdcp.copy_length = cmd.SrcSize.width * cmd.DstFormat.BytesPerTexel;
+              cmdcp.copy_length = (cmd.SrcSize.width + block - 1) / block * cmd.DstFormat.BytesPerTexel;
               cmdcp.src = src->buffer();
               cmdcp.src_offset = src_sub_offset + src_offset;
               cmdcp.dst = dst->buffer();
@@ -4021,6 +4136,8 @@ public:
         });
         promote_flush = true;
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("readback");
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL) {
           InvalidateCurrentPass(true);
           UseCopyDestination(staging_dst);
@@ -4040,8 +4157,9 @@ public:
               cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
           auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_READ);
           auto [dst, dst_offset] = enc.access(dst_->buffer(), 0, dst_->length, DXMT_ENCODER_RESOURCE_ACESS_WRITE);
-          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
-                        cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
+          const uint32_t block = BCStagingBlock(cmd.DstFormat);
+          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y / block * dst_->bytesPerRow +
+                        cmd.DstOrigin.x / block * cmd.DstFormat.BytesPerTexel;
           auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
           cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
           cmd_cpbuf.src = src;
@@ -4120,8 +4238,10 @@ public:
             return;
           }
           const uint32_t tsz = bc_decode_texel_size(bc_kind);
-          const size_t dec_pitch = (size_t)cmd.SrcSize.width * tsz;
-          const size_t dec_slice = dec_pitch * cmd.SrcSize.height;
+          const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+          const size_t dec_pitch =
+              astc ? (size_t)((cmd.SrcSize.width + 3) / 4) * 16 : (size_t)cmd.SrcSize.width * tsz;
+          const size_t dec_slice = dec_pitch * (astc ? (cmd.SrcSize.height + 3) / 4 : cmd.SrcSize.height);
           std::unique_ptr<uint8_t[]> dec(new (std::nothrow) uint8_t[dec_slice]);
           if (!dec) {
             g_cp_bc_stg_fail.fetch_add(1, std::memory_order_relaxed);
@@ -4131,8 +4251,9 @@ public:
           const size_t src_off = (size_t)cmd.SrcOrigin.z * staging_src->bytesPerImage +
                                  ((size_t)cmd.SrcOrigin.y >> 2) * staging_src->bytesPerRow +
                                  ((size_t)cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
-          bc_decode_image((const uint8_t *)base + src_off, staging_src->bytesPerRow,
-                          dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)base + src_off, staging_src->bytesPerRow,
+              dec.get(), cmd.SrcSize.width, cmd.SrcSize.height, bc_kind);
 
           SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
           auto [decoded_buffer, decoded_offset] = AllocateStagingBuffer(dec_slice, 16);
@@ -4203,6 +4324,8 @@ public:
           }
         });
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage() != dst->astcStorage())
+          return AstcCopySkipped("copy with an RGBA8-stored texture");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4294,6 +4417,8 @@ public:
         // copy from staging to default
         UNIMPLEMENTED("copy from compressed staging to default");
       } else if (auto src = GetTexture(cmd.pSrc)) {
+        if (src->astcStorage())
+          return AstcCopySkipped("BC blocks read as another format");
         // on-device copy
         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
@@ -4580,7 +4705,8 @@ public:
                                     ? bc_decode_kind(cmd.DstFormat.PixelFormat) : 0;
           const uint32_t lw = std::max(1u, (dst->width() << mip_bias) >> cmd.Dst.MipLevel);
           const uint32_t lh = std::max(1u, (dst->height() << mip_bias) >> cmd.Dst.MipLevel);
-          if (cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
+          /* dxmt-astc-clamp: the refill writes texels, an ASTC texture holds blocks. */
+          if (!dst->astcStorage() && cmd.Dst.MipLevel + 1 == mip_bias && (dst->lostLevels() & 1u) && drop_kind &&
               cmd.DstSize.depth == 1 && cmd.DstOrigin.x == 0 && cmd.DstOrigin.y == 0 &&
               cmd.DstSize.width == lw && cmd.DstSize.height == lh &&
               !device->GetMTLDevice().supportsBCTextureCompression()) {
@@ -4650,12 +4776,47 @@ public:
       const int bc_kind = (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)
                               ? bc_decode_kind(cmd.DstFormat.PixelFormat)
                               : 0;
+      /* fix/gpt-audit-20261227: BC6H has no decoder (bc_kind == 0), so the
+       * decode below never fired and raw BC blocks were staged into the
+       * remapped RGBA16Float texture (pitch guard then dropped them, leaving
+       * zero/fill). Creation-time uploads synthesise a deterministic fill for
+       * exactly this case; do the same on the streamed path. Never upload
+       * raw blocks for a format we cannot decode. */
+      if (!bc_kind && (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC) &&
+          bc_is_unsupported_src(cmd.DstFormat.PixelFormat) && cmd.DstSize.depth == 1 &&
+          !device->GetMTLDevice().supportsBCTextureCompression() &&
+          cmd.DstSize.width && cmd.DstSize.height) {
+        const uint32_t fill_texel = bc_fill_texel_size(cmd.DstFormat.PixelFormat);
+        const size_t fill_pitch = (size_t)cmd.DstSize.width * fill_texel;
+        const size_t fill_slice = fill_pitch * cmd.DstSize.height;
+        bc_decoded.reset(new (std::nothrow) uint8_t[fill_slice]);
+        if (!bc_decoded) {
+          g_bc_stream_fail.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        bc_fill_pattern(cmd.DstFormat.PixelFormat, bc_decoded.get(),
+                        cmd.DstSize.width, cmd.DstSize.height, cmd.Dst.MipLevel);
+        pSrcData = bc_decoded.get();
+        SrcRowPitch = (UINT)fill_pitch;
+        SrcDepthPitch = (UINT)fill_slice;
+        cmd.EffectiveBytesPerRow = (uint32_t)fill_pitch;
+        cmd.EffectiveRows = cmd.DstSize.height;
+        static std::atomic<unsigned> bc_fill_stream_n{0};
+        unsigned fn = bc_fill_stream_n.fetch_add(1, std::memory_order_relaxed);
+        if (fn < 6 || (fn & 0xff) == 0)
+          ERR("[bc-fill] streamed unsupported BC fmt=", (unsigned)cmd.DstFormat.PixelFormat,
+              " ", cmd.DstSize.width, "x", cmd.DstSize.height,
+              " level=", cmd.Dst.MipLevel, " -> deterministic fill, raw upload suppressed (#", fn, ")");
+      }
       if (bc_kind && cmd.DstSize.depth == 1 &&
           !device->GetMTLDevice().supportsBCTextureCompression() &&
           cmd.DstSize.width && cmd.DstSize.height) {
         const uint32_t tsz = bc_decode_texel_size(bc_kind);
-        const size_t dec_pitch = (size_t)cmd.DstSize.width * tsz;
-        const size_t dec_slice = dec_pitch * cmd.DstSize.height;
+        const bool astc = dst->astcStorage();   /* dxmt-bc-astc: blocks, not texels */
+        const uint32_t dec_rows = astc ? (cmd.DstSize.height + 3) / 4 : cmd.DstSize.height;
+        const size_t dec_pitch =
+            astc ? (size_t)((cmd.DstSize.width + 3) / 4) * 16 : (size_t)cmd.DstSize.width * tsz;
+        const size_t dec_slice = dec_pitch * dec_rows;
         bc_decoded.reset(new (std::nothrow) uint8_t[dec_slice]);
         if (!bc_decoded) {
           /* ml744: FAIL SAFE. Falling through here would upload the raw block
@@ -4670,14 +4831,15 @@ public:
         }
         {
           PerfTimer _t{g_perf.decode_ns};   /* ml1254 */
-          bc_decode_image((const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
-                          cmd.DstSize.width, cmd.DstSize.height, bc_kind);
+          (astc ? bc_to_astc_image : bc_decode_image)(
+              (const uint8_t *)pSrcData, SrcRowPitch, bc_decoded.get(),
+              cmd.DstSize.width, cmd.DstSize.height, bc_kind);
         }
         pSrcData = bc_decoded.get();
         SrcRowPitch = (UINT)dec_pitch;
         SrcDepthPitch = (UINT)dec_slice;
         cmd.EffectiveBytesPerRow = (uint32_t)dec_pitch;
-        cmd.EffectiveRows = cmd.DstSize.height;
+        cmd.EffectiveRows = dec_rows;
         g_bc_stream_ok[bc_kind & 15].fetch_add(1, std::memory_order_relaxed);
       }
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
@@ -4704,6 +4866,21 @@ public:
         }
       }
       if (is_nv12) {
+        static const bool s_nv12_diag_on = [] {
+          const char *e = getenv("MADEIRA_DIAG");
+          return e && e[0] == '1' && !e[1];
+        }();
+        static std::atomic<uint32_t> s_nv12_upd_log{0};
+        if (s_nv12_diag_on && s_nv12_upd_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+          const uint8_t *yb = (const uint8_t *)pSrcData;
+          const uint8_t *uvb = yb + (size_t)SrcRowPitch * cmd.DstSize.height;
+          WARN("[nv12-upd] cpu dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
+               " pitch=", SrcRowPitch, " depthPitch=", SrcDepthPitch,
+               " effBpr=", cmd.EffectiveBytesPerRow, " effRows=", cmd.EffectiveRows,
+               " uv=", uv_w, "x", uv_h, " uvbpr=", uv_bpr,
+               " y0=", (unsigned)yb[0], ",", (unsigned)yb[1],
+               " uv0=", (unsigned)uvb[0], ",", (unsigned)uvb[1]);
+        }
         auto uv_base_offset = offset + bytes_per_depth_slice * cmd.DstSize.depth;
         const char *uv_src = ((const char *)pSrcData) + (size_t)SrcRowPitch * cmd.DstSize.height;
         if (uv_bpr == SrcRowPitch) {
@@ -4761,7 +4938,8 @@ public:
 
       /* ml1252: REFILL LEVELS A CLAMPED COPY LOST -- see RefillLostLevels. The
        * level just uploaded is decoded in bc_decoded; the one below it may be lost. */
-      if (mip_bias && bc_decoded && refill_full_level && ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
+      if (mip_bias && bc_decoded && refill_full_level && !refill_dst->astcStorage() &&
+          ((refill_dst->lostLevels() >> (refill_level + 1)) & 1u)) {
         PerfTimer _t{g_perf.refill_ns};   /* ml1254 */
         RefillLostLevels(refill_dst, bc_decoded.get(), std::max(1u, refill_dst->width() >> refill_level),
                          std::max(1u, refill_dst->height() >> refill_level), bc_kind, refill_level + 1, refill_slice);
@@ -4822,6 +5000,15 @@ public:
         cmd_cptex.level = cmd.Dst.MipLevel;
         cmd_cptex.origin = cmd.DstOrigin;
         if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_NV12) {
+          static const bool s_nv12_buf_diag_on = [] {
+            const char *e = getenv("MADEIRA_DIAG");
+            return e && e[0] == '1' && !e[1];
+          }();
+          static std::atomic<uint32_t> s_nv12_buf_log{0};
+          if (s_nv12_buf_diag_on && s_nv12_buf_log.fetch_add(1, std::memory_order_relaxed) < 4) {
+            WARN("[nv12-upd] buf dst=", cmd.DstSize.width, "x", cmd.DstSize.height,
+                 " dstH=", cmd.Dst.Height, " pitch=", SrcRowPitch, " depthPitch=", SrcDepthPitch);
+          }
           auto texture_uv =
               enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, DXMT_ENCODER_RESOURCE_ACESS_WRITE, 1);
           auto &cmd_cptex_uv = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
@@ -4961,6 +5148,32 @@ public:
     });
   }
 
+  /* madeira [uav-only-size]: a pass with only UAVs bound has no texture to take its size from. It must reach the far edge of
+   * every viewport, and a pass that is open must end when a viewport no longer fits.
+   * env.MADEIRA_DXMT_UAV_ONLY_SIZE = 0: the first viewport's width and height at the start of the pass, as before. */
+  uint32_t uav_only_width_ = 0;
+  uint32_t uav_only_height_ = 0;
+
+  static bool
+  UAVOnlySizeFix() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_UAV_ONLY_SIZE") != "0";
+    return on;
+  }
+
+  void
+  GetUAVOnlySize(uint32_t &width, uint32_t &height) {
+    float right = 0.0f, bottom = 0.0f;
+    for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
+      auto &viewport = state_.Rasterizer.viewports[i];
+      if (!(viewport.Width > 0.0f && viewport.Height > 0.0f))
+        continue;
+      right = std::max(right, viewport.TopLeftX + viewport.Width);
+      bottom = std::max(bottom, viewport.TopLeftY + viewport.Height);
+    }
+    width = (uint32_t)std::ceil(std::min(right, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+    height = (uint32_t)std::ceil(std::min(bottom, (float)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION));
+  }
+
   /**
   Switch to render encoder and set all states (expect for pipeline state)
   */
@@ -5056,6 +5269,8 @@ public:
         auto &viewport = state_.Rasterizer.viewports[0];
         render_target_width = viewport.Width;
         render_target_height = viewport.Height;
+        if (UAVOnlySizeFix())
+          GetUAVOnlySize(render_target_width, render_target_height);
         uav_only_sample_count = state->UAVOnlySampleCount();
         if (!(render_target_width && render_target_height)) {
           ERR("uav only rendering is enabled but viewport is empty");
@@ -5063,6 +5278,8 @@ public:
         }
         uav_only = true;
       }
+      uav_only_width_ = uav_only ? render_target_width : 0;
+      uav_only_height_ = uav_only ? render_target_height : 0;
 
       auto allocated_encoder_argbuf_size = std::make_unique<uint64_t>(0);
       allocated_encoder_argbuf_size_ = allocated_encoder_argbuf_size.get();
@@ -5235,10 +5452,29 @@ public:
     Desc.SampleCount = state_.OutputMerger.SampleCount;
   }
 
+  /* madeira [mesh-index-key]: a geometry or tessellation pipeline reads the index buffer itself and is compiled for one
+   * index format, or for none. The pipeline that is set may only stay when this draw has the same.
+   * env.MADEIRA_DXMT_MESH_INDEX_KEY = 0: it always stays, as before. */
+  SM50_INDEX_BUFFER_FORAMT mesh_index_format_ = SM50_INDEX_BUFFER_FORMAT_NONE;
+
+  template <bool IndexedDraw>
+  void
+  CheckMeshIndexFormat() {
+    static const bool mesh_index_key = env::getEnvVar("MADEIRA_DXMT_MESH_INDEX_KEY") != "0";
+    SM50_INDEX_BUFFER_FORAMT format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    if constexpr (IndexedDraw)
+      format = state_.InputAssembler.IndexBufferFormat == DXGI_FORMAT_R32_UINT ? SM50_INDEX_BUFFER_FORMAT_UINT32
+                                                                               : SM50_INDEX_BUFFER_FORMAT_UINT16;
+    if (mesh_index_key && mesh_index_format_ != format)
+      InvalidateRenderPipeline();
+    mesh_index_format_ = format;
+  }
+
   template <bool IndexedDraw>
   DrawCallStatus
   FinalizeTessellationRenderPipeline() {
     if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
+    CheckMeshIndexFormat<IndexedDraw>();
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady)
       return DrawCallStatus::Tessellation;
     auto HS = GetManagedShader<PipelineStage::Hull>();
@@ -5290,8 +5526,6 @@ public:
       pso->GetPipeline(&GraphicsPipeline); // may block
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      if (!GraphicsPipeline.PipelineState)
-        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -5320,6 +5554,7 @@ public:
   DrawCallStatus
   FinalizeGeometryRenderPipeline() {
     if (dxmt_no_mesh_draws()) return DrawCallStatus::Invalid;   /* ml869 */
+    CheckMeshIndexFormat<IndexedDraw>();
     if (cmdbuf_state == CommandBufferState::GeometryRenderPipelineReady)
       return DrawCallStatus::Geometry;
     if (!SwitchToRenderEncoder()) {
@@ -5336,8 +5571,6 @@ public:
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -5391,8 +5624,6 @@ public:
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
       pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -5487,6 +5718,10 @@ public:
       auto render_target_height = state_.OutputMerger.RenderTargetHeight == 0
                                       ? (UINT)state_.Rasterizer.viewports[0].Height
                                       : state_.OutputMerger.RenderTargetHeight;
+      if (uav_only_width_ && UAVOnlySizeFix()) {
+        render_target_width = uav_only_width_;
+        render_target_height = uav_only_height_;
+      }
       auto scissors = AllocateCommandData<WMTScissorRect>(state_.Rasterizer.NumViewports);
       for (unsigned i = 0; i < state_.Rasterizer.NumViewports; i++) {
         if (allow_scissor) {
@@ -5556,8 +5791,6 @@ public:
                ArgumentEncodingContext &enc) {
       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
       pso->GetPipeline(&ComputePipeline); // may block
-      if (!ComputePipeline.PipelineState)
-        return;
       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
       cmd.type = WMTComputeCommandSetPSO;
       cmd.pso = ComputePipeline.PipelineState;

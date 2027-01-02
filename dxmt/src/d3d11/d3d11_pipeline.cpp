@@ -6,6 +6,7 @@
 #include "log/log.hpp"
 #include "util_futex.hpp"
 #include <atomic>
+#include <cstring>
 
 namespace dxmt {
 
@@ -19,12 +20,20 @@ public:
         topology_class(pDesc->TopologyClass), device_(pDevice),
         pBlendState(pDesc->BlendState),
         RasterizationEnabled(pDesc->RasterizationEnabled),
-        SampleCount(pDesc->SampleCount) {
+        SampleCount(pDesc->SampleCount),
+        vs_shader_(pDesc->VertexShader),
+        ps_shader_(pDesc->PixelShader),
+        sample_mask_(pDesc->SampleMask),
+        dual_source_blending_(pDesc->BlendState && pDesc->BlendState->IsDualSourceBlending()),
+        disable_depth_output_(depth_stencil_format == WMTPixelFormatInvalid) {
+    vs_id_ = pDesc->VertexShader->sha1().string();
+    ps_id_ = pDesc->PixelShader ? pDesc->PixelShader->sha1().string() : "none";
     uint32_t unorm_output_reg_mask = 0;
     for (unsigned i = 0; i < num_rtvs; i++) {
       rtv_formats[i] = pDesc->ColorAttachmentFormats[i];
       unorm_output_reg_mask |= (uint32_t(IsUnorm8RenderTargetFormat(pDesc->ColorAttachmentFormats[i])) << i);
     }
+    unorm_output_reg_mask_ = unorm_output_reg_mask;
 
     if (pDesc->SOLayout) {
       VertexShader =
@@ -99,8 +108,31 @@ public:
 
     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
 
+    if (state_ == nullptr && !retried_vs_iface_ && vs_shader_ && ps_shader_) {
+      std::string err_str_storage = err ? err.description().getUTF8String() : std::string{};
+      const char *err_str = err ? err_str_storage.c_str() : nullptr;
+      if (err_str && std::strstr(err_str, "mismatching vertex shader output")) {
+        retried_vs_iface_ = true;
+        WARN("Retrying PSO (vs_", vs_id_, " ps_", ps_id_,
+             ") with SM50_SHADER_PSO_VERTEX_INTERFACE");
+        PixelShader = ps_shader_->get_shader(ShaderVariantPixel{
+            sample_mask_, dual_source_blending_, disable_depth_output_,
+            unorm_output_reg_mask_, vs_shader_});
+        if (!PixelShader->GetShader(&ps)) {
+          return PixelShader;
+        }
+        info.fragment_function = ps.Function;
+        err = nullptr;
+        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      }
+    }
+
     if (state_ == nullptr) {
-      ERR("Failed to create PSO: ", err.description().getUTF8String());
+      ERR("Failed to create PSO (vs_", vs_id_, " ps_", ps_id_,
+          " nrtv=", num_rtvs, " rtv0=", (num_rtvs > 0 ? (int)rtv_formats[0] : 0),
+          " dsv=", (int)depth_stencil_format, " topo=", (int)topology_class,
+          " sc=", SampleCount, " psrt=", ps_valid_render_targets,
+          " rast=", RasterizationEnabled, "): ", err.description().getUTF8String());
       return this;
     }
 
@@ -130,6 +162,15 @@ private:
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool RasterizationEnabled;
   UINT SampleCount;
+  std::string vs_id_;
+  std::string ps_id_;
+  ManagedShader vs_shader_;
+  ManagedShader ps_shader_;
+  UINT sample_mask_;
+  uint32_t unorm_output_reg_mask_;
+  bool dual_source_blending_;
+  bool disable_depth_output_;
+  bool retried_vs_iface_ = false;
 };
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>
@@ -143,6 +184,7 @@ class MTLCompiledComputePipelineImpl
 public:
   MTLCompiledComputePipelineImpl(MTLD3D11Device *pDevice, ManagedShader shader)
       : device_(pDevice) {
+    cs_id_ = shader->sha1().string();
     ComputeShader = shader->get_shader(ShaderVariantDefault{});
     uint32_t total_tgsize = shader->reflection().ThreadgroupSize[0] *
                             shader->reflection().ThreadgroupSize[1] *
@@ -176,7 +218,8 @@ public:
     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
 
     if (!state_) {
-      ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+      ERR("Failed to create compute PSO (cs_", cs_id_,
+          " tgm32=", tgsize_is_multiple_of_sgwidth, "): ", err.description().getUTF8String());
       return this;
     }
 
@@ -198,6 +241,7 @@ private:
   CompiledShader *ComputeShader;
   WMT::Reference<WMT::ComputePipelineState> state_;
   bool tgsize_is_multiple_of_sgwidth;
+  std::string cs_id_;
 };
 
 std::unique_ptr<MTLCompiledComputePipeline>

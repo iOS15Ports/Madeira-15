@@ -1928,6 +1928,20 @@ static NTSTATUS update_attr_list( PS_ATTRIBUTE_LIST *attr, HANDLE thread, const 
             GROUP_AFFINITY *aff = attr->Attributes[i].ValuePtr, converted;
             if (get_wow_teb( teb ) && ios_wow_affinity32( &attr->Attributes[i], &converted )) aff = &converted;
             status = NtSetInformationThread( thread, ThreadGroupInformation, aff, sizeof(*aff) );
+#ifdef WINE_IOS
+            if (status)
+            {
+                static unsigned int aff_logs;
+                if (aff_logs++ < 8 && aff)
+                    dprintf( 2, "[thr-aff] ignoring failed ThreadGroupInformation status=0x%x "
+                             "size=%lu mask=0x%llx group=%u res=%u/%u/%u sys=0x%llx (keeping thread alive)\n",
+                             (unsigned)status, (unsigned long)attr->Attributes[i].Size,
+                             (unsigned long long)aff->Mask, (unsigned)aff->Group,
+                             (unsigned)aff->Reserved[0], (unsigned)aff->Reserved[1], (unsigned)aff->Reserved[2],
+                             (unsigned long long)get_system_affinity_mask() );
+                status = STATUS_SUCCESS;
+            }
+#endif
             if (status) break;
         }
     }
@@ -2179,6 +2193,22 @@ void abort_thread( int status )
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+#ifdef WINE_IOS
+    /* Reap exited threads on cross-thread TerminateThread / abort paths too:
+     * OpenMP (VCOMP140.DLL) terminates worker threads via NtTerminateThread
+     * (self=0), which exits here instead of exit_thread(). Without reaping,
+     * every killed thread leaks its TEB, kernel stack, 64-bit stack, and
+     * 32-bit stack, exhausting the shared task VA map. */
+    {
+        TEB *teb = NtCurrentTeb();
+        const char *checked = getenv( "MADEIRA_THREAD_REAP_CHECKED" );
+        if (teb && !(checked && checked[0] == '0'))
+        {
+            extern void ios_ea_reap_exited_thread( TEB *current );
+            ios_ea_reap_exited_thread( teb );
+        }
+    }
+#endif
     pthread_exit_wrapper( status );
 }
 

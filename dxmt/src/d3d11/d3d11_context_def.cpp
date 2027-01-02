@@ -217,7 +217,10 @@ public:
           ret->second = {new_allocation.ptr(), id};
         }
         // collect allocated buffers and recycle them when the command list is released
-        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, false});
+        /* Upstream 70371ad8 (0054-dxmt-deferred-map): mark the newest deferred
+         * Map(DISCARD) linear-texture allocation as latest so it is not reused
+         * while still bound after the command list executes. */
+        ctx_state.current_cmdlist->used_dynamic_lineartextures.push_back({dynamic, new_allocation, true});
         EmitST([allocation = new_allocation, texture = Rc(dynamic->texture)](ArgumentEncodingContext &enc) mutable {
           auto _ = texture->rename(forward_rc(allocation));
         });
@@ -383,8 +386,11 @@ public:
     ctx_state.current_cmdlist->promote_flush = promote_flush;
     promote_flush = false;
 
-    for (const auto &[_, building_query] : ctx_state.building_visibility_queries) {
-      End(building_query.first.ptr());
+    /* Upstream 64751858 (0074-dxmt-finish-queries): End() erases the query
+     * from building_visibility_queries, invalidating range-for iterators. */
+    while (!ctx_state.building_visibility_queries.empty()) {
+      Com<IMTLD3DOcclusionQuery> query = ctx_state.building_visibility_queries.begin()->second.first;
+      End(query.ptr());
     }
     ctx_state.building_visibility_queries.clear();
     D3D11_ASSERT(

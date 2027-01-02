@@ -1,0 +1,33 @@
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index e2f4a8d..c3a1b92 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -214,7 +214,27 @@ std::optional<FEX::Windows::InvalidationTracker> InvalidationTracker;
+ std::atomic<bool> ProcessTerminating {false};
+ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+-std::optional<FEX::Windows::ImageTracker> ImageTracker;
++
++/* iOS-Madeira: never run ~ImageTracker() at process exit (DLL_PROCESS_DETACH).
++ * fsn2, Sunrider, and don't starve all hit c00000fd recursive stack overflow
++ * (depth ~261k, 32B frames) inside ImageTracker::~ImageTracker() destroying
++ * MappedImages (libc++ __tree::__destroy) during NtTerminateProcess teardown. */
++template<typename T>
++struct LeakOnExitOptional {
++  alignas(T) unsigned char Storage[sizeof(T)];
++  T* Ptr = nullptr;
++
++  template<typename... Args>
++  T& emplace(Args&&... args) {
++    Ptr = new (Storage) T(std::forward<Args>(args)...);
++    return *Ptr;
++  }
++
++  explicit operator bool() const { return Ptr != nullptr; }
++  T* operator->() const { return Ptr; }
++  T& operator*() const { return *Ptr; }
++};
++LeakOnExitOptional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+ // iOS-Madeira: arm64ec-mingw doesn't reliably run global C++ ctors, so the
+ // recursive_mutex / unordered_map below would be zero-init'd and any lock()

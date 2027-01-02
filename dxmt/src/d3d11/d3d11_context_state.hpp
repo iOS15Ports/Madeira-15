@@ -35,6 +35,7 @@ struct CONSTANT_BUFFER_B {
   Com<D3D11ResourceCommon> Buffer;
   UINT FirstConstant;
   UINT NumConstants;
+  bool Ranged = false; // madeira [cb-full-range]: set with *SetConstantBuffers1 and a range
 };
 
 typedef BindingSet<CONSTANT_BUFFER_B, 14> ConstantBufferBindingSet;
@@ -108,6 +109,9 @@ struct D3D11InputAssemblerStageState {
 struct D3D11OutputMergerStageState {
   Com<D3D11RenderTargetView> RTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
   Com<D3D11DepthStencilView> DSV;
+  /* madeira [dxmt-rt-over-depth]: the depth buffer the game bound but the pass is drawn without;
+   * OMGetRenderTargets still returns it */
+  Com<D3D11DepthStencilView> DSVLeftOut;
   UINT NumRTVs;
 
   UAVBindingSet UAVs;

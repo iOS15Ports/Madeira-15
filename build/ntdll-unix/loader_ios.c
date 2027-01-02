@@ -3214,9 +3214,21 @@ void ios_default_keyed_event_register( HANDLE handle )
     pthread_mutex_unlock( &ios_keyed_event_lock );
 }
 
+/* The lock is one for all programs. NtCreateKeyedEvent below is a server request, and a thread of a program that ended
+ * exits at its next request, unless it is inside an uninterrupted section (server_ios.c): then it first leaves the
+ * section. env.MADEIRA_KEYED_EVENT_HOLD = 0: a plain lock, as before, which such a thread kept for good. */
+static int ios_keyed_event_hold(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_KEYED_EVENT_HOLD" ); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 HANDLE ios_default_keyed_event(void)
 {
     TEB *teb = NtCurrentTeb();
+    const int hold = ios_keyed_event_hold();
+    sigset_t sigset;
     void *peb = teb ? teb->Peb : NULL;
     ULONG_PTR pid = teb ? (ULONG_PTR)teb->ClientId.UniqueProcess : 0;
     HANDLE handle = 0;
@@ -3231,7 +3243,8 @@ HANDLE ios_default_keyed_event(void)
         if (!on) ERR( "[keyed-event] MADEIRA_KEYED_EVENT_PER_PROCESS=0: one default keyed event for every process\n" );
     }
     if (!on || !peb) return keyed_event;
-    pthread_mutex_lock( &ios_keyed_event_lock );
+    if (hold) server_enter_uninterrupted_section( &ios_keyed_event_lock, &sigset );
+    else pthread_mutex_lock( &ios_keyed_event_lock );
     for (i = 0; i < ARRAY_SIZE(ios_keyed_events); i++)
         if (ios_keyed_events[i].peb == peb && ios_keyed_events[i].pid == pid)
         {
@@ -3253,7 +3266,8 @@ HANDLE ios_default_keyed_event(void)
             handle = keyed_event;
         }
     }
-    pthread_mutex_unlock( &ios_keyed_event_lock );
+    if (hold) server_leave_uninterrupted_section( &ios_keyed_event_lock, &sigset );
+    else pthread_mutex_unlock( &ios_keyed_event_lock );
     return handle;
 }
 
@@ -3465,6 +3479,15 @@ static void start_main_thread(void)
         ios_jumbo_holdback_init();
     }
 
+#ifdef WINE_IOS
+    /* The session's own program needs its entry too: without one its threads read
+     * main_image_info, which holds another program's image while a child boots.
+     * env.MADEIRA_SESSION_IMAGE_INFO = 0: no entry, as before. */
+    {
+        const char *e = getenv( "MADEIRA_SESSION_IMAGE_INFO" );
+        if (!(e && e[0] == '0')) ios_register_proc_ident( teb->Peb, &main_image_info );
+    }
+#endif
     WINE_IOS_LOG("load_ntdll...");
     load_ntdll();
     WINE_IOS_LOG("load_wow64_ntdll...");
@@ -3854,10 +3877,24 @@ static pthread_key_t ios_child_boot_key;
 static int ios_child_boot_key_ok;
 static __thread int ios_child_boot_held;
 
+/* main_image_info holds a booting child's image from load_main_exe() until
+ * wine_ios_child_main() puts the session's back. A child that ends in between
+ * (its image could not be mapped) never gets there, so whoever drops the boot
+ * lock puts it back. The session's own copy is in the registry (start_main_thread);
+ * without one this does nothing. */
+static void ios_session_image_info_restore( void )
+{
+    extern void *ios_session_peb_get( void );   /* virtual_ios.c */
+    const SECTION_IMAGE_INFORMATION *info = ios_image_info_for_peb( ios_session_peb_get() );
+
+    if (info != &main_image_info) main_image_info = *info;
+}
+
 static void ios_child_boot_key_dtor( void *held )
 {
     if (!held) return;
     dprintf( STDERR_FILENO, "[Wine child] ml1213: a booting child exited holding the boot lock; released\n" );
+    ios_session_image_info_restore();
     pthread_mutex_unlock( &ios_child_boot_mutex );
 }
 
@@ -3871,6 +3908,7 @@ void ios_child_boot_unlock( void )
 {
     if (!ios_child_boot_held) return;
     ios_child_boot_held = 0;
+    ios_session_image_info_restore();
     if (ios_child_boot_key_ok) pthread_setspecific( ios_child_boot_key, NULL );
     pthread_mutex_unlock( &ios_child_boot_mutex );
 }
@@ -4370,6 +4408,19 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
 
 #ifdef RLIMIT_NOFILE
     set_max_limit( RLIMIT_NOFILE );
+#ifdef WINE_IOS
+    {
+        /* one line, log only: how many files this device lets the whole app hold open */
+        struct rlimit limit = { 0 };
+        int per_proc = 0;
+        size_t size = sizeof(per_proc);
+
+        getrlimit( RLIMIT_NOFILE, &limit );
+        sysctlbyname( "kern.maxfilesperproc", &per_proc, &size, NULL, 0 );
+        dprintf( 2, "[fd-limit] open files: limit %llu, most %llu, per process %d\n",
+                 (unsigned long long)limit.rlim_cur, (unsigned long long)limit.rlim_max, per_proc );
+    }
+#endif
 #endif
 #ifdef RLIMIT_AS
     set_max_limit( RLIMIT_AS );

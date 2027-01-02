@@ -1,5 +1,6 @@
 #include "ftl.hpp"
 #include "dxmt_format.hpp"
+#include "util_env.hpp"
 #include "util_error.hpp"
 #include "log/log.hpp"   /* ml752 */
 #include "dxgi.h"
@@ -187,8 +188,10 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     }
     // Apple 8: M2
 
-    APPEND_CAP(WMTPixelFormatRG32Uint, FormatCapability::Atomic)
-    APPEND_CAP(WMTPixelFormatRG32Sint, FormatCapability::Atomic)
+    if (RG32AtomicSupported(device)) {   /* dxmt-rg32-atomic-apple9 */
+      APPEND_CAP(WMTPixelFormatRG32Uint, FormatCapability::Atomic)
+      APPEND_CAP(WMTPixelFormatRG32Sint, FormatCapability::Atomic)
+    }
 
     APPEND_CAP(WMTPixelFormatDepth16Unorm, FormatCapability::Sparse)
     APPEND_CAP(WMTPixelFormatStencil8, FormatCapability::Sparse)
@@ -326,6 +329,19 @@ FormatCapabilityInspector::Inspect(WMT::Device device) {
     throw MTLD3DError("Invalid MTLDevice");
   }
 };
+
+bool
+RG32AtomicSupported(WMT::Device device) {   /* dxmt-rg32-atomic-apple9 */
+  static const bool apple9_rule = [] {
+    const bool on = env::getEnvVar("MADEIRA_DXMT_RG32_APPLE9") == "1";
+    if (on)
+      Logger::warn("[dxmt-rg32-apple9] on: RG32 64-bit texture atomics need Apple9");
+    return on;
+  }();
+  if (!apple9_rule)
+    return device.supportsFamily(WMTGPUFamilyApple8);
+  return device.supportsFamily(WMTGPUFamilyApple9);
+}
 
 WMTPixelFormat
 Forget_sRGB(WMTPixelFormat format) {
@@ -584,6 +600,11 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: {
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
     description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
+    static const bool ds_staging = env::getEnvVar("MADEIRA_DXMT_DS_STAGING") != "0";
+    if (ds_staging) {
+      description.Flag |= MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+      description.BytesPerTexel = 8;
+    }
     break;
   }
   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: {
@@ -735,6 +756,11 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
   case DXGI_FORMAT_D24_UNORM_S8_UINT: {
     description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
+    static const bool ds_staging = env::getEnvVar("MADEIRA_DXMT_DS_STAGING") != "0";
+    if (ds_staging) {
+      description.Flag |= MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+      description.BytesPerTexel = 4;
+    }
     break;
   }
   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: {

@@ -5,6 +5,7 @@
 #include "d3d11_pipeline.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "dxmt_tasks.hpp"
+#include "util_env.hpp"
 #include "log/log.hpp"
 #include "config/config.hpp"   /* ml1222: d3d11.keepShaderIR */
 #include "sha1/sha1_util.hpp"
@@ -62,6 +63,7 @@ madeira_parse_cb_sizes(const void *pBytecode, uint32_t BytecodeLength, uint16_t 
 #endif
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
 #include <atomic>
 #include <vector>
@@ -131,6 +133,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     uint16_t cb_vec4_[14] = {}; /* madeira-bcd: short constant buffers */
 #endif
     std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+    dxmt::mutex variants_mutex_; /* Upstream 64751858/0069-dxmt-variant-lock */
     /* ml1222: the shader object SM50Initialize returns (SM50ShaderInternal)
      * lives in the host heap and, like this object, for the device's
      * lifetime: shaders_ never evicts. airconv no longer keeps its parsed
@@ -144,6 +147,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
      * parse_mutex_ and keeps it. SM50Compile parses the program again for
      * every compile, so that first compile parses the bytecode twice. */
     std::vector<uint8_t> bytecode_;
+    std::vector<uint8_t> vs_bytecode_;
     dxmt::mutex parse_mutex_;
 
   public:
@@ -211,6 +215,13 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return arguments_info_buffer + reflection_.NumConstantBuffers;
     };
     virtual CompiledShader *get_shader(ShaderVariant variant) {
+      /* Upstream 64751858 (0069-dxmt-variant-lock): two deferred contexts may
+       * request variants of the same shader concurrently under different
+       * pipeline-map locks. env.MADEIRA_DXMT_VARIANT_LOCK = 0 disables. */
+      static const bool variant_lock = env::getEnvVar("MADEIRA_DXMT_VARIANT_LOCK") != "0";
+      std::unique_lock<dxmt::mutex> lock(variants_mutex_, std::defer_lock);
+      if (variant_lock)
+        lock.lock();
       auto c = variants.insert({variant, nullptr});
       if (c.second) {
         c.first->second = std::visit(
@@ -223,6 +234,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
       return c.first->second.get();
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
+
+    void keep_vs_bytecode(const void *code, uint32_t len) {
+      std::lock_guard<dxmt::mutex> lock(parse_mutex_);
+      if (vs_bytecode_.empty() && code && len)
+        vs_bytecode_.assign((const uint8_t *)code, (const uint8_t *)code + len);
+    }
+
+    virtual const void *vertex_bytecode(uint32_t *size) override {
+      std::lock_guard<dxmt::mutex> lock(parse_mutex_);
+      if (size)
+        *size = (uint32_t)vs_bytecode_.size();
+      return vs_bytecode_.empty() ? nullptr : vs_bytecode_.data();
+    }
 
 #ifdef DXMT_DEBUG
     void *bytecode;
@@ -334,6 +358,17 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   dxmt::mutex mutex_cs_;
 
+  /* Upstream c64a138c (0044-dxmt-compile-join): scheduler_ is declared before
+   * the pipeline maps, so destroy order would free the maps under running
+   * workers. Declare this last so workers join first. */
+  struct StopWorkersFirst {
+    task_scheduler<ThreadpoolWork *> &scheduler;
+    ~StopWorkersFirst() {
+      if (env::getEnvVar("MADEIRA_D3D11_COMPILE_JOIN") != "0")
+        scheduler.stop();
+    }
+  } stop_workers_first_{scheduler_};
+
   CachedSM50Shader *CreateShader(const void *pBytecode,
                                  uint32_t BytecodeLength) {
     auto sha1 = Sha1HashState::compute(pBytecode, BytecodeLength);
@@ -380,6 +415,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     if (!managed_shader) {
       return E_FAIL;
     }
+    managed_shader->keep_vs_bytecode(pBytecode, BytecodeLength);
     *ppShader =
         ref(new TShaderBase<ID3D11VertexShader, MTLD3D10VertexShader>(device, managed_shader));
     return S_OK;

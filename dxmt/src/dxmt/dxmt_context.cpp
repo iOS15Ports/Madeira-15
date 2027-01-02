@@ -7,8 +7,10 @@
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
+#include "util_env.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
+#include <cstdlib>
 #include <cfloat>
 #include "dxmt_mem_census.hpp"
 #include "config/config.hpp"   /* ml754 */
@@ -39,6 +41,13 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
   dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterNearest;
   dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterNearest;
   dummy_sampler_info_.mip_filter = WMTSamplerMipFilterNotMipmapped;
+  // madeira [null-sampler]: in Direct3D 10 to 12 a slot with no sampler has the default sampler: linear in all three filters,
+  // with mipmaps, clamped. env.MADEIRA_DXMT_NULL_SAMPLER = 0: nearest texel of the top level, as before.
+  if (env::getEnvVar("MADEIRA_DXMT_NULL_SAMPLER") != "0") {
+    dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterLinear;
+    dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterLinear;
+    dummy_sampler_info_.mip_filter = WMTSamplerMipFilterLinear;
+  }
   dummy_sampler_info_.lod_min_clamp = 0.0f;
   dummy_sampler_info_.lod_max_clamp = FLT_MAX;
   dummy_sampler_info_.max_anisotroy = 1;
@@ -965,17 +974,29 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
   static std::atomic<uint64_t> diag_flush_seq{0};
   static std::atomic<uint64_t> diag_big_flushes{0};
   static std::atomic<unsigned> diag_max_encoders{0};
-  const uint64_t diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  static const bool diag_enc_probe_on = [] {
+    const char *e = std::getenv("DXMT_ENC_PROBE");
+    return e && e[0] == '1';
+  }();
+  // Efficiency: the counters below exist only for the probe dump, so with
+  // the probe off (the default) a flush must not pay three atomic RMWs for
+  // diagnostics nobody reads. With the probe on, the counting order and
+  // the sampling condition are exactly as before.
   const bool diag_coalescer = encoder_count > 64;
+  uint64_t diag_seq = 0;
   uint64_t diag_big = 0;
-  if (diag_coalescer)
-    diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
-  unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
-  while (encoder_count > diag_prev_max &&
-         !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
+  bool diag_sample = false;
+  if (diag_enc_probe_on) {
+    diag_seq = diag_flush_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (diag_coalescer)
+      diag_big = diag_big_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+    unsigned diag_prev_max = diag_max_encoders.load(std::memory_order_relaxed);
+    while (encoder_count > diag_prev_max &&
+           !diag_max_encoders.compare_exchange_weak(diag_prev_max, encoder_count, std::memory_order_relaxed)) {
+    }
+    diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
+                  (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
   }
-  const bool diag_sample = diag_seq <= 4 || !(diag_seq % 600) ||
-                           (diag_coalescer && (diag_big <= 8 || !(diag_big % 60)));
   // Slot tables live outside the lambda so the pre and post dumps of
   // one flush share one identity mapping (a-slot/t-slot numbers are
   // comparable across the two lines).
@@ -1131,6 +1152,19 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       for (i = j + 1; i < std::min(encoder_count, j + kEncoderOptimizerThreshold); i++) {
         if (encoders[i]->type == EncoderType::Null)
           continue;
+        /* Never merge, fold, or discard stores across encoders whose dependency
+         * sets are incomplete (buffer->texture uploads, readbacks, presents). */
+        switch (encoders[i]->type) {
+        case EncoderType::Blit:
+        case EncoderType::StretchBlit:
+        case EncoderType::Resolve:
+        case EncoderType::Compute:
+        case EncoderType::Present:
+          i = encoder_count;
+          continue;
+        default:
+          break;
+        }
         if (checkEncoderRelation(encoders[j], encoders[i]) == DXMT_ENCODER_LIST_OP_SYNCHRONIZE)
           break;
       }
@@ -1999,9 +2033,36 @@ ArgumentEncodingContext::isClearStencilSignatureMatched(ClearEncoderData *clear,
   return &render->stencil;
 }
 
+/* env.MADEIRA_D3D9_PART_RESOLVE = 0: a shader resolve is always folded into the draw pass, as before. */
+static bool
+partResolveCheck() {
+  static const bool on = env::getEnvVar("MADEIRA_D3D9_PART_RESOLVE") != "0";
+  return on;
+}
+
 ArgumentEncodingContext::ResolveSignatureMatchResult
 ArgumentEncodingContext::isResolveSignatureMatched(RenderEncoderData *render, ResolveEncoderData *resolve) {
   ResolveSignatureMatchResult ret{};
+  /* A shader resolve (pso set, Direct3D 9 only) can be a part of the source, go
+   * to another place or into another format. Metal's own resolve can do none of
+   * that: it always resolves the whole attachment, 1:1 and in one format. */
+  if (resolve->is_depth && partResolveCheck())
+    return ret;
+  if (resolve->pso && partResolveCheck()) {
+    auto &src = resolve->src->allocation->descriptor;
+    auto &dst = resolve->dst->allocation->descriptor;
+    const auto src_key = resolve->src->key, dst_key = resolve->dst->key;
+    const uint64_t w = src->width(src_key), h = src->height(src_key);
+    if (src->pixelFormat(src_key) != dst->pixelFormat(dst_key) || dst->width(dst_key) != w || dst->height(dst_key) != h)
+      return ret;
+    if (resolve->src_rect && (resolve->src_rect->x || resolve->src_rect->y))
+      return ret;
+    if (resolve->dst_origin.x || resolve->dst_origin.y)
+      return ret;
+    if ((resolve->resolve_size.width && resolve->resolve_size.width != w) ||
+        (resolve->resolve_size.height && resolve->resolve_size.height != h))
+      return ret;
+  }
   for (unsigned i = 0; i < render->render_target_count; i++) {
     auto &color = render->colors[i];
     if (!color.attachment)

@@ -505,7 +505,7 @@ static int ios_child_slot_gone( int i, double now )
 static int ios_child_is_helper( const char *name )
 {
     static int legacy = -1;
-    static const char *const parts[] = { "crs-handler", "handler", "report", "helper" };
+    static const char *const parts[] = { "crs-handler", "crs-video", "handler", "report", "helper" };
     static const char *const after_crash[] = { "pad", "rpt", "send", "dump", "log", "monitor", "service", "submit",
                                                "upload", "client", "server", "collect", "watch", "guard", "daemon",
                                                "catch", "notif", "telemetry", "analy", "diag", "trace", "detect",
@@ -525,16 +525,59 @@ static int ios_child_is_helper( const char *name )
     return 0;
 }
 
-/* The image path as the process was spawned (a Windows path), printable ASCII only, cut to IOS_CHILD_PATH - 1. Never logged:
- * an app-side game-end watch reads it (madeira_child_report) to tell where a program lives. */
+/* The image path as the process was spawned (a Windows path), UTF-8 encoded and truncated
+ * cleanly on a code-point boundary to IOS_CHILD_PATH - 1. Control characters become '?'.
+ * Read by ios_wow_child_in_hold_folder() (exact UTF-8 match against MADEIRA_WOW_HOLD_FOR)
+ * and madeira_child_report(). */
 static void ios_child_path_text( char *out, const UNICODE_STRING *image )
 {
     unsigned i, len = image->Length / sizeof(WCHAR), n = 0;
 
-    for (i = 0; i < len && n < IOS_CHILD_PATH - 1; i++)
+    for (i = 0; i < len; i++)
     {
-        WCHAR c = image->Buffer[i];
-        out[n++] = (c >= 32 && c < 127 && c != '\t') ? (char)c : '?';
+        unsigned int cp = image->Buffer[i];
+
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len)
+        {
+            unsigned int lo = image->Buffer[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF)
+            {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                i++;
+            }
+            else cp = '?';
+        }
+        else if (cp < 32 || cp == 127 || (cp >= 0xDC00 && cp <= 0xDFFF))
+        {
+            cp = '?';
+        }
+
+        if (cp < 0x80)
+        {
+            if (n + 1 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)cp;
+        }
+        else if (cp < 0x800)
+        {
+            if (n + 2 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xC0 | (cp >> 6));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+        else if (cp < 0x10000)
+        {
+            if (n + 3 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xE0 | (cp >> 12));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+        else
+        {
+            if (n + 4 >= IOS_CHILD_PATH) break;
+            out[n++] = (char)(0xF0 | (cp >> 18));
+            out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
     }
     out[n] = 0;
 }
@@ -1399,7 +1442,7 @@ static void madeira_steam_session_log( const UNICODE_STRING *image )
     /* Helpers a game spawns (a shader compiler such as fxc.exe, installers,
      * crash reporters such as Nixxes' crs-handler.exe) are not the game. */
     {
-        static const char * const helpers[] = { "fxc", "redist", "dxsetup", "crash", "crs-handler", "setup", "install" };
+        static const char * const helpers[] = { "fxc", "redist", "dxsetup", "crash", "crs-handler", "crs-video", "setup", "install" };
         char lower[64];
         for (i = 0; i <= n; i++) lower[i] = (name[i] >= 'A' && name[i] <= 'Z') ? name[i] + 32 : name[i];
         for (i = 0; i < sizeof(helpers) / sizeof(helpers[0]); i++) if (strstr( lower, helpers[i] )) return;
@@ -4343,6 +4386,23 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         /* noreturn */
     }
 #endif
+#ifdef WINE_IOS
+    /* kill-reap. From the BCD fork by thebcd69 (build/ntdll-unix/process_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+     * A program that ANOTHER program ends (Ubisoft Connect's game starter ends the copy it could not inject into) never runs
+     * its own exit here, so its code buffers, window and handles stayed allocated for the rest of the session.
+     * env.MADEIRA_KILL_REAP = 1 (off without it) runs the teardown the storm guard already uses for a child ended from outside.
+     * Ask the server who it is before it dies. */
+    void *reap_peb = NULL;
+    if (handle && handle != NtCurrentProcess())
+    {
+        const char *reap = getenv( "MADEIRA_KILL_REAP" );
+        PROCESS_BASIC_INFORMATION pbi;
+
+        if (reap && reap[0] == '1' && !reap[1] &&
+            !NtQueryInformationProcess( handle, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ))
+            reap_peb = pbi.PebBaseAddress;
+    }
+#endif
     SERVER_START_REQ( terminate_process )
     {
         req->handle    = wine_server_obj_handle( handle );
@@ -4351,6 +4411,17 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         self = reply->self;
     }
     SERVER_END_REQ;
+#ifdef WINE_IOS
+    if (reap_peb && !ret && !self && reap_peb != NtCurrentTeb()->Peb)
+    {   /* kill-reap: a live child only, never the owner of the fixed-base image */
+        extern int ios_exe_win_owned_by( void *peb );
+        extern int ios_end_child_process_async( void *peb, int status );
+
+        if (!ios_exe_win_owned_by( reap_peb ) && ios_end_child_process_async( reap_peb, (int)exit_code ))
+            dprintf( 2, "[kill-reap] process peb=%p ended by another process (exit code 0x%x): its code buffers, window and "
+                        "handles are released as an exit would (MADEIRA_KILL_REAP=1)\n", reap_peb, (unsigned int)exit_code );
+    }
+#endif
     if (self)
     {
 #ifdef WINE_IOS

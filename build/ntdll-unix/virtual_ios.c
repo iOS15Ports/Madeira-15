@@ -10261,7 +10261,10 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
          * the other. Record the raw kr so the allocation-failure probe can name
          * what the kernel actually said. */
         ios_af_set( 6, (int)ret, start, size );
-        errno = (ret == KERN_NO_SPACE ? EEXIST : ENOMEM);
+        /* Map KERN_INVALID_ADDRESS (e.g. fixed reserves inside iOS's 4 GB
+         * __PAGEZERO) to EEXIST -> STATUS_CONFLICTING_ADDRESSES instead of
+         * ENOMEM -> STATUS_NO_MEMORY so runtimes can retry another address. */
+        errno = (ret == KERN_NO_SPACE || ret == KERN_INVALID_ADDRESS ? EEXIST : ENOMEM);
         ptr = MAP_FAILED;
     }
 #else
@@ -12561,6 +12564,28 @@ static NTSTATUS ios_stub_unix_call_ok(void *args) {
  * be a table of stubs. 4096 slots covers the largest builtin enum
  * (opengl32 funcs_count = 3107). */
 #define IOS_STUB_TABLE_SIZE 4096
+/* gl-empty-extensions. From the BCD fork by thebcd69 (build/ntdll-unix/virtual_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * Far Cry 4's hardware detection (systemdetection64.dll) asks for the OpenGL extension list although it got no OpenGL, and
+ * its own strstr stops the game on the missing string (exit 0x80000003). env.MADEIRA_GL_EMPTY_EXTENSIONS = 1 (off without
+ * it): a 64-bit program without an OpenGL backend gets an empty list; every other OpenGL call fails as before.
+ * 127 is unix_glGetString in wine/dlls/opengl32/unixlib.h. */
+#define IOS_GL_UNIX_GLGETSTRING 127
+#define IOS_GL_EXTENSIONS 0x1f03
+struct ios_gl_get_string_params { void *teb; unsigned int name; const unsigned char *ret; };
+
+static NTSTATUS ios_gl_stub_get_string( void *args )
+{
+    static const unsigned char empty[1];
+    static _Thread_local int said;
+    const char *e = getenv( "MADEIRA_GL_EMPTY_EXTENSIONS" );
+    struct ios_gl_get_string_params *p = args;
+    NTSTATUS status = ios_stub_unix_call( args );
+
+    if (!e || e[0] != '1' || e[1] || NtCurrentTeb()->WowTebOffset || p->name != IOS_GL_EXTENSIONS) return status;
+    p->ret = empty;
+    if (!said++) dprintf( 2, "[gl-empty-ext] glGetString(GL_EXTENSIONS) -> \"\" (env.MADEIRA_GL_EMPTY_EXTENSIONS = 1)\n" );
+    return STATUS_SUCCESS;
+}
 static unixlib_entry_t ios_stub_unix_call_table[IOS_STUB_TABLE_SIZE];
 /* opengl32 variant: process_attach / thread_attach / process_detach
  * (codes 0-2 in dlls/opengl32/unixlib.h) return SUCCESS so DllMain lets
@@ -12577,6 +12602,7 @@ static void ios_init_stub_tables(void)
     ios_gl_stub_unix_call_table[0] = ios_stub_unix_call_ok;  /* process_attach */
     ios_gl_stub_unix_call_table[1] = ios_stub_unix_call_ok;  /* thread_attach */
     ios_gl_stub_unix_call_table[2] = ios_stub_unix_call_ok;  /* process_detach */
+    ios_gl_stub_unix_call_table[IOS_GL_UNIX_GLGETSTRING] = ios_gl_stub_get_string;   /* gl-empty-extensions */
 }
 
 /* DXMT's unix call table, statically linked into Madeira.app via
@@ -13442,6 +13468,44 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
 #endif
 }
 
+
+/* commit-guard-clear. From the BCD fork by thebcd69 (build/ntdll-unix/virtual_ios.c, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+ * Half-Life 2 with its built-in browser died 9 s after the start: a commit of 4 KB pages was unreadable because another 4 KB
+ * page of the same 16 KB host page still had a guard bit, although nothing was committed there (Windows gives an uncommitted
+ * page no guard). env.MADEIRA_COMMIT_GUARD_CLEAR = 1 (off without it) clears such a leftover bit before the commit; a
+ * committed page's guard bit stays. */
+static int ios_commit_guard_clear_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_COMMIT_GUARD_CLEAR" );
+        on = e && e[0] == '1' && !e[1];
+    }
+    return on;
+}
+
+static void ios_commit_guard_clear( const void *base, size_t size, ULONG protect )
+{
+    static unsigned said;
+    const char *a = base, *e = a + size, *lo = ROUND_ADDR( a, host_page_mask ), *hi, *p;
+
+    if (!ios_commit_guard_clear_on() || (protect & PAGE_GUARD) || !size) return;
+    hi = (const char *)ROUND_ADDR( e - 1, host_page_mask ) + host_page_size;
+    for (p = lo; p < hi; p += page_size)
+    {
+        BYTE v;
+        if (p >= a && p < e) continue;   /* the commit's own pages */
+        v = get_page_vprot( p );
+        if ((v & VPROT_GUARD) && !(v & VPROT_COMMITTED))
+        {
+            set_page_vprot_bits( p, page_size, 0, VPROT_GUARD );
+            if (said++ < 16)
+                dprintf( 2, "[commit-guard] MADEIRA_COMMIT_GUARD_CLEAR=1: guard bit cleared on the uncommitted page %p (vprot was 0x%02x) beside the commit %p+0x%lx\n",
+                         p, v, base, (unsigned long)size );
+        }
+    }
+}
 
 /***********************************************************************
  *           set_page_vprot_exec_write_protect
@@ -22396,6 +22460,17 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 #endif
             if (!ceiling_relaxable)
             {
+                static int ps_diag = -1;
+                static unsigned ps_n;
+                if (ps_diag < 0)
+                {
+                    const char *e = getenv( "MADEIRA_DIAG" );
+                    ps_diag = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+                }
+                if (ps_diag && ++ps_n <= 16)
+                    dprintf( 2, "[alloc-scan] size=0x%zx view=0x%zx top_down=%d start=%p end=%p limit=%p..%p errno=%d fail=%p\n",
+                             size, view_size, top_down, start, end, (void *)limit_low, (void *)limit_high,
+                             ios_scan_fail_errno, ios_scan_fail_addr );
                 ios_af_set( 2, ios_scan_fail_errno, ios_scan_fail_addr, size );
                 return STATUS_NO_MEMORY;
             }
@@ -26103,7 +26178,7 @@ static BOOL ios_subfloor_window_held( ULONG_PTR low, ULONG_PTR real )
  * oversize-reserve = 1 (Game details > Large memory reservations). Off, such a
  * reserve fails as before: a program that falls back to a smaller one when it
  * fails would otherwise get a "successful" reserve whose top cannot be committed. */
-#define IOS_OVERSIZE_MIN   0x1000000000ULL   /* 64 GB */
+#define IOS_OVERSIZE_MIN   0xc00000000ULL    /* 48 GB (UE5 unhinted reserve on 63 GB iPadOS 15.6 map; still above 16/32 GB PartitionAlloc pools) */
 #define IOS_OVERSIZE_ALIGN 0x4000000UL       /* 64 MB */
 
 static long long ios_oversize_real_mb( void )
@@ -26252,6 +26327,439 @@ static void ios_fft_arena_patch( char *base, const IMAGE_NT_HEADERS *nt, const I
     ios_fft_arena_size = arena;
     dprintf( 2, "[fft-arena] ml1299 %s: arena 65536 MB -> %llu MB (movabs at rva 0x%lx); ml1298 reserves it real\n",
              exe, (unsigned long long)(arena >> 20), (unsigned long)(a - 2 - (uintptr_t)base) );
+}
+
+/* [ue5-malloc]: generic FMallocBinned3 -> KERNEL32 HeapAlloc/HeapFree replacement
+ * for x64 UE5 executables (inspired by seedds/nxnative's ue_malloc.py).
+ *
+ * UE5's FMallocBinned3 reserves 48 x 1 GB = 48 GB of virtual address space up
+ * front. On iPadOS 15.6 the task map is capped at 63 GB with FEX's 8 GB arena
+ * in the middle, so a contiguous 48 GB reservation never fits and pool slot 44
+ * (+44 GB) is out of range for partial reserve (ml1298).
+ *
+ * Instead of guessing command-line flags (Shipping builds strip -ansimalloc /
+ * -mimalloc), find FMallocBinned3 dynamically from its L"Binned3" name string
+ * -> GetDescriptiveName getter -> vtable -> unique constructor (verified against
+ * the MSVC x64 slot layout) -> KERNEL32 IAT (GetProcessHeap/HeapAlloc/HeapFree),
+ * write a 395-byte position-independent x64 stub directly into the dead ctor
+ * body before the JIT pool copy is made, and rewrite the active vtable slots.
+ * Zero extra pages, zero new DLLs, no hardcoded game names or RVAs.
+ * On by default; env.MADEIRA_UE5_HEAP=0 disables. */
+struct ue5_stub_asm
+{
+    unsigned char buf[512];
+    size_t len, base_rva;
+    struct { size_t pos; unsigned kind; size_t target; } fixups[32];
+    size_t nfix;
+};
+static void ue5_emit( struct ue5_stub_asm *a, const unsigned char *b, size_t n )
+{
+    memcpy( a->buf + a->len, b, n );
+    a->len += n;
+}
+static void ue5_align( struct ue5_stub_asm *a, size_t n )
+{
+    while (a->len % n) a->buf[a->len++] = 0xcc;
+}
+static void ue5_rip32( struct ue5_stub_asm *a, const unsigned char *pfx, size_t pn, size_t target_rva )
+{
+    ue5_emit( a, pfx, pn );
+    a->fixups[a->nfix].pos = a->len;
+    a->fixups[a->nfix].kind = 0; /* abs rva */
+    a->fixups[a->nfix].target = target_rva;
+    a->nfix++;
+    a->len += 4;
+}
+static size_t ue5_jcc8_ph( struct ue5_stub_asm *a, unsigned char op )
+{
+    size_t idx = a->nfix++;
+    a->buf[a->len++] = op;
+    a->fixups[idx].pos = a->len;
+    a->fixups[idx].kind = 1; /* rel8 */
+    a->buf[a->len++] = 0;
+    return idx;
+}
+static void ue5_rel32_to( struct ue5_stub_asm *a, unsigned char op, size_t target_off )
+{
+    a->buf[a->len++] = op;
+    a->fixups[a->nfix].pos = a->len;
+    a->fixups[a->nfix].kind = 2; /* rel32 */
+    a->fixups[a->nfix].target = target_off;
+    a->nfix++;
+    a->len += 4;
+}
+static void ue5_patch_here( struct ue5_stub_asm *a, size_t idx )
+{
+    a->fixups[idx].target = a->len;
+}
+static int ue5_resolve( struct ue5_stub_asm *a )
+{
+    size_t i;
+    for (i = 0; i < a->nfix; i++)
+    {
+        size_t p = a->fixups[i].pos, t = a->fixups[i].target;
+        if (a->fixups[i].kind == 0)
+        {
+            int32_t d = (int32_t)((intptr_t)t - (intptr_t)(a->base_rva + p + 4));
+            memcpy( a->buf + p, &d, 4 );
+        }
+        else if (a->fixups[i].kind == 1)
+        {
+            intptr_t d = (intptr_t)t - (intptr_t)(p + 1);
+            if (d < -128 || d > 127) return -1;
+            a->buf[p] = (unsigned char)(signed char)d;
+        }
+        else
+        {
+            int32_t d = (int32_t)((intptr_t)t - (intptr_t)(p + 4));
+            memcpy( a->buf + p, &d, 4 );
+        }
+    }
+    return 0;
+}
+
+static void ios_ue5_binned3_patch( char *base, const IMAGE_NT_HEADERS *nt, const IMAGE_SECTION_HEADER *sec,
+                                   SIZE_T total_size, const UNICODE_STRING *nt_name )
+{
+    const char *env = getenv( "MADEIRA_UE5_HEAP" );
+    const IMAGE_SECTION_HEADER *tx_s = NULL, *rd_s = NULL, *pd_s = NULL;
+    const unsigned char *tx, *rd;
+    DWORD tx_va, tx_sz, rd_va, rd_sz, i;
+    ULONGLONG img_base, t_lo, t_hi;
+    static const unsigned char b3_u16[] = { 'B',0,'i',0,'n',0,'n',0,'e',0,'d',0,'3',0,0,0 };
+    DWORD b3_rva = 0, getter_rva = 0, vt_rva = 0, ctor_rva = 0, ctor_end = 0;
+    size_t j, nslots = 0, vt_off = 0, getter_hits = 0, vt_hits = 0, vt_xrefs = 0;
+    DWORD iat_gph = 0, iat_ha = 0, iat_hf = 0;
+    const IMAGE_DATA_DIRECTORY *imp_dir;
+    struct ue5_stub_asm a;
+    size_t off_dtor, off_quant, off_getsize, off_free, off_malloc, off_realloc;
+    size_t f_gs, f_gs2, f_fr, f_fr2, f_mc, f_ma, f_mb, f_md, f_mo, f_rp, f_rb, f_rd, f_rc, f_rs;
+    uintptr_t pg, pe;
+    ULONGLONG *vt_rw;
+    ULONGLONG noop_va;
+    /* MAGIC = 0x4d41444549524135 ("5ARIEDAM") guards free/realloc/getsize
+     * against foreign, pre-GMalloc, or double-freed pointers. */
+    static const unsigned char ue5_magic[8] = { 0x35,0x41,0x52,0x49,0x45,0x44,0x41,0x4d };
+
+    if (env && env[0] == '0') return;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    /* Main executable only (skip DLLs). */
+    if (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) return;
+    if (total_size < 0x1000000) return; /* UE5 Shipping binaries are >> 16 MB */
+
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        if (!memcmp( sec[i].Name, ".text\0\0\0", 8 )) tx_s = &sec[i];
+        else if (!memcmp( sec[i].Name, ".rdata\0\0", 8 )) rd_s = &sec[i];
+        else if (!memcmp( sec[i].Name, ".pdata\0\0", 8 )) pd_s = &sec[i];
+    }
+    if (!tx_s || !rd_s || !pd_s) return;
+    tx_va = tx_s->VirtualAddress; tx_sz = tx_s->Misc.VirtualSize;
+    rd_va = rd_s->VirtualAddress; rd_sz = rd_s->Misc.VirtualSize;
+    if (tx_va + tx_sz > total_size || rd_va + rd_sz > total_size ||
+        pd_s->VirtualAddress + pd_s->Misc.VirtualSize > total_size) return;
+
+    tx = (const unsigned char *)base + tx_va;
+    rd = (const unsigned char *)base + rd_va;
+    img_base = nt->OptionalHeader.ImageBase;
+    t_lo = img_base + tx_va;
+    t_hi = t_lo + tx_sz;
+
+    /* 1. Find L"Binned3\0" in .rdata. */
+    for (j = 0; j + sizeof(b3_u16) <= rd_sz; j += 2)
+    {
+        if (!memcmp( rd + j, b3_u16, sizeof(b3_u16) ))
+        {
+            if (!b3_rva) b3_rva = rd_va + (DWORD)j;
+            else return; /* not unique */
+        }
+    }
+    if (!b3_rva) return;
+
+    /* 2. Find unique getter: lea rax, [rip+disp]; ret -> b3_rva. */
+    for (j = 0; j + 8 <= tx_sz; j++)
+    {
+        if (tx[j] == 0x48 && tx[j+1] == 0x8d && tx[j+2] == 0x05 && tx[j+7] == 0xc3)
+        {
+            int32_t disp;
+            memcpy( &disp, tx + j + 3, 4 );
+            if (tx_va + (DWORD)j + 7 + (DWORD)disp == b3_rva)
+            {
+                getter_rva = tx_va + (DWORD)j;
+                getter_hits++;
+            }
+        }
+    }
+    if (getter_hits != 1) return;
+
+    /* 3. Find unique vtable containing img_base + getter_rva in .rdata. */
+    {
+        ULONGLONG want = img_base + getter_rva;
+        for (j = 0; j + 8 <= rd_sz; j += 8)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + j, 8 );
+            if (q == want) { vt_off = j; vt_hits++; }
+        }
+    }
+    if (vt_hits != 1) return;
+    {
+        size_t s = vt_off, e = vt_off + 8;
+        while (s >= 8)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + s - 8, 8 );
+            if (q >= t_lo && q < t_hi) s -= 8; else break;
+        }
+        while (e + 8 <= rd_sz)
+        {
+            ULONGLONG q;
+            memcpy( &q, rd + e, 8 );
+            if (q >= t_lo && q < t_hi) e += 8; else break;
+        }
+        nslots = (e - s) / 8;
+        vt_rva = rd_va + (DWORD)s;
+        vt_off = s;
+    }
+
+    /* 4. Validate the UE5 MSVC x64 FMallocBinned3 vtable layout (getter at slot 25, 31 slots). */
+    if (nslots < 31) return;
+    {
+        ULONGLONG s_arr[31];
+        const unsigned char *fn;
+        memcpy( s_arr, rd + vt_off, sizeof(s_arr) );
+        if (s_arr[25] != img_base + getter_rva) return;
+        /* slots 1..4 all return false (xor al,al; ret) */
+        if (s_arr[1] != s_arr[2] || s_arr[2] != s_arr[3] || s_arr[3] != s_arr[4]) return;
+        fn = (const unsigned char *)base + (s_arr[1] - img_base);
+        if (fn[0] != 0x32 || fn[1] != 0xc0 || fn[2] != 0xc3) return;
+        /* slot 6 (TryMalloc) = mov rax,[rcx]; jmp [rax+0x28] */
+        fn = (const unsigned char *)base + (s_arr[6] - img_base);
+        if (memcmp( fn, "\x48\x8b\x01\x48\xff\x60\x28", 7 )) return;
+        /* slot 8 (TryRealloc) = mov rax,[rcx]; jmp [rax+0x38] */
+        fn = (const unsigned char *)base + (s_arr[8] - img_base);
+        if (memcmp( fn, "\x48\x8b\x01\x48\xff\x60\x38", 7 )) return;
+        /* slots 10 & 11 (MallocZeroed/TryMallocZeroed) equal */
+        if (s_arr[10] != s_arr[11]) return;
+        /* slots 23 & 24 return true (mov al,1; ret) */
+        if (s_arr[23] != s_arr[24]) return;
+        fn = (const unsigned char *)base + (s_arr[23] - img_base);
+        if (fn[0] != 0xb0 || fn[1] != 0x01 || fn[2] != 0xc3) return;
+        /* slots 29 & 30 return 0 */
+        if (s_arr[29] != s_arr[30]) return;
+        fn = (const unsigned char *)base + (s_arr[29] - img_base);
+        if (fn[0] != 0x33 || fn[1] != 0xc0 || fn[2] != 0xc3) return;
+        /* slot 19 must be ret (0xc2 0x00 0x00 or 0xc3) for no-op reuse */
+        noop_va = s_arr[19];
+        fn = (const unsigned char *)base + (noop_va - img_base);
+        if (!(fn[0] == 0xc3 || (fn[0] == 0xc2 && fn[1] == 0x00 && fn[2] == 0x00))) return;
+    }
+
+    /* 5. Find vtable xrefs in .text: must be exactly 2 (ctor + dtor). */
+    {
+        DWORD xr[4];
+        for (j = 0; j + 7 <= tx_sz; j++)
+        {
+            if ((tx[j] == 0x48 || tx[j] == 0x4c) && tx[j+1] == 0x8d && (tx[j+2] & 0xc7) == 0x05)
+            {
+                int32_t disp;
+                memcpy( &disp, tx + j + 3, 4 );
+                if (tx_va + (DWORD)j + 7 + (DWORD)disp == vt_rva)
+                {
+                    if (vt_xrefs < 4) xr[vt_xrefs] = tx_va + (DWORD)j;
+                    vt_xrefs++;
+                }
+            }
+        }
+        if (vt_xrefs != 2) return;
+        /* The destructor starts at slot 0; the other xref is inside the constructor. */
+        {
+            ULONGLONG dtor_rva;
+            DWORD pd_va = pd_s->VirtualAddress, pd_sz = pd_s->Misc.VirtualSize;
+            const DWORD *pf = (const DWORD *)(base + pd_va);
+            DWORD nfn = pd_sz / 12, k;
+            memcpy( &dtor_rva, rd + vt_off, 8 );
+            dtor_rva -= img_base;
+            for (k = 0; k < nfn; k++)
+            {
+                DWORD b = pf[k*3], e = pf[k*3+1];
+                if (xr[0] >= b && xr[0] < e && !(dtor_rva >= b && dtor_rva < e))
+                { ctor_rva = b; ctor_end = e; break; }
+                if (xr[1] >= b && xr[1] < e && !(dtor_rva >= b && dtor_rva < e))
+                { ctor_rva = b; ctor_end = e; break; }
+            }
+        }
+    }
+    if (!ctor_rva || ctor_end <= ctor_rva + 512) return;
+
+    /* 6. Locate GetProcessHeap, HeapAlloc, HeapFree in KERNEL32.dll IAT. */
+    imp_dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imp_dir->VirtualAddress || imp_dir->VirtualAddress + imp_dir->Size > total_size) return;
+    {
+        const IMAGE_IMPORT_DESCRIPTOR *id = (const IMAGE_IMPORT_DESCRIPTOR *)(base + imp_dir->VirtualAddress);
+        for (; id->Name; id++)
+        {
+            const char *dll = base + id->Name;
+            DWORD th = id->OriginalFirstThunk ? id->OriginalFirstThunk : id->FirstThunk;
+            const ULONGLONG *p;
+            DWORD k;
+            if (strcasecmp( dll, "kernel32.dll" )) continue;
+            p = (const ULONGLONG *)(base + th);
+            for (k = 0; p[k]; k++)
+            {
+                const char *fn;
+                if (p[k] & (1ULL << 63)) continue;
+                fn = base + (DWORD)p[k] + 2;
+                if (!strcmp( fn, "GetProcessHeap" )) iat_gph = id->FirstThunk + k * 8;
+                else if (!strcmp( fn, "HeapAlloc" )) iat_ha = id->FirstThunk + k * 8;
+                else if (!strcmp( fn, "HeapFree" )) iat_hf = id->FirstThunk + k * 8;
+            }
+            break;
+        }
+    }
+    if (!iat_gph || !iat_ha || !iat_hf) return;
+
+    /* Make sure no JIT pool copy already exists. */
+    for (i = 0; i < ios_jit_mapping_count; i++)
+        if (ios_jit_mappings[i].pe_base == base && !ios_jit_mappings[i].unmapped) return;
+
+    /* 7. Assemble position-independent x64 FMalloc stub into dead ctor body. */
+    memset( &a, 0, sizeof(a) );
+    a.base_rva = ctor_rva;
+    /* ctor(rcx=this, dl=bRegTLS) */
+    ue5_rip32( &a, (const unsigned char *)"\x48\x8d\x05", 3, vt_rva );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\x01\x48\x89\xc8\xc3", 7 );
+    ue5_align( &a, 16 );
+    /* dtor(rcx=this, edx=flags) */
+    off_dtor = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc8\xc3", 4 );
+    ue5_align( &a, 16 );
+    /* quantize(rcx=this, rdx=count, r8d=align) */
+    off_quant = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xd0\xc3", 4 );
+    ue5_align( &a, 16 );
+    /* getsize(rcx=this, rdx=ptr, r8=out) */
+    off_getsize = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_gs = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x42\xe0", 4 );
+    f_gs2 = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x42\xf0\x49\x89\x00\xb0\x01\xc3", 10 );
+    ue5_patch_here( &a, f_gs );
+    ue5_patch_here( &a, f_gs2 );
+    ue5_emit( &a, (const unsigned char *)"\x32\xc0\xc3", 3 );
+    ue5_align( &a, 16 );
+    /* free(rcx=this, rdx=ptr) */
+    off_free = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_fr = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x42\xe0", 4 );
+    f_fr2 = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xc7\x42\xe0\x00\x00\x00\x00", 8 );
+    ue5_emit( &a, (const unsigned char *)"\x53\x48\x83\xec\x20\x48\x8b\x5a\xe8", 9 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_hf );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x5b", 5 );
+    ue5_patch_here( &a, f_fr );
+    ue5_patch_here( &a, f_fr2 );
+    ue5_emit( &a, (const unsigned char *)"\xc3", 1 );
+    ue5_align( &a, 16 );
+    /* malloc(rcx=this, rdx=count, r8d=align) */
+    off_malloc = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x53\x41\x54\x41\x55\x48\x83\xec\x20\x48\x85\xd2", 12 );
+    f_mc = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\xba\x01\x00\x00\x00", 5 );
+    ue5_patch_here( &a, f_mc );
+    ue5_emit( &a, (const unsigned char *)"\x49\x89\xd4\x45\x89\xc5\x41\x83\xfd\x10", 10 );
+    f_ma = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x41\xbd\x10\x00\x00\x00", 6 );
+    ue5_patch_here( &a, f_ma );
+    ue5_emit( &a, (const unsigned char *)"\x49\x81\xfc\x00\x00\x01\x00", 7 );
+    f_mb = ue5_jcc8_ph( &a, 0x72 );
+    ue5_emit( &a, (const unsigned char *)"\x41\x81\xfd\x00\x00\x01\x00", 7 );
+    f_md = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x41\xbd\x00\x00\x01\x00", 6 );
+    ue5_patch_here( &a, f_mb );
+    ue5_patch_here( &a, f_md );
+    ue5_emit( &a, (const unsigned char *)"\x4f\x8d\x5c\x25\x1f\x4c\x89\xdb", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_gph );
+    ue5_emit( &a, (const unsigned char *)"\x48\x89\xc1\x31\xd2\x49\x89\xd8", 8 );
+    ue5_rip32( &a, (const unsigned char *)"\xff\x15", 2, iat_ha );
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
+    f_mo = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x8d\x4d\xff\x48\x8d\x50\x20\x48\x01\xca\x48\xf7\xd1\x48\x21\xca", 17 );
+    ue5_emit( &a, (const unsigned char *)"\x49\xb9", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\x4a\xe0\x48\x89\x42\xe8\x4c\x89\x62\xf0\x48\x89\xd0", 15 );
+    ue5_patch_here( &a, f_mo );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5b\xc3", 10 );
+    ue5_align( &a, 16 );
+    /* realloc(rcx=this, rdx=ptr, r8=count, r9d=align) */
+    off_realloc = a.len;
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xd2", 3 );
+    f_rp = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xc2\x45\x89\xc8", 6 );
+    ue5_rel32_to( &a, 0xe9, off_malloc );
+    ue5_patch_here( &a, f_rp );
+    ue5_emit( &a, (const unsigned char *)"\x4d\x85\xc0", 3 );
+    f_rb = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xec\x28", 4 );
+    ue5_rel32_to( &a, 0xe8, off_free );
+    ue5_emit( &a, (const unsigned char *)"\x31\xc0\x48\x83\xc4\x28\xc3", 7 );
+    ue5_patch_here( &a, f_rb );
+    ue5_emit( &a, (const unsigned char *)"\x53\x56\x57\x41\x54\x41\x55\x48\x83\xec\x20\x48\x89\xcb\x48\x89\xd6\x4d\x89\xc4\x45\x89\xcd\x4c\x89\xe2\x45\x89\xe8", 29 );
+    ue5_rel32_to( &a, 0xe8, off_malloc );
+    ue5_emit( &a, (const unsigned char *)"\x48\x85\xc0", 3 );
+    f_rd = ue5_jcc8_ph( &a, 0x74 );
+    ue5_emit( &a, (const unsigned char *)"\x49\x89\xc5\x48\x89\xc7", 6 );
+    ue5_emit( &a, (const unsigned char *)"\x48\xb8", 2 );
+    ue5_emit( &a, ue5_magic, 8 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x39\x46\xe0", 4 );
+    f_rs = ue5_jcc8_ph( &a, 0x75 );
+    ue5_emit( &a, (const unsigned char *)"\x48\x8b\x4e\xf0\x49\x39\xcc", 7 );
+    f_rc = ue5_jcc8_ph( &a, 0x73 );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe1", 3 );
+    ue5_patch_here( &a, f_rc );
+    ue5_emit( &a, (const unsigned char *)"\xfc\xf3\xa4\x48\x89\xd9\x48\x89\xf2", 9 );
+    ue5_rel32_to( &a, 0xe8, off_free );
+    ue5_patch_here( &a, f_rs );
+    ue5_emit( &a, (const unsigned char *)"\x4c\x89\xe8", 3 );
+    ue5_patch_here( &a, f_rd );
+    ue5_emit( &a, (const unsigned char *)"\x48\x83\xc4\x20\x41\x5d\x41\x5c\x5f\x5e\x5b\xc3", 12 );
+
+    if (ue5_resolve( &a ) || a.len > ctor_end - ctor_rva) return;
+
+    /* 8. Write stub into .text and rewrite vtable entries in .rdata. */
+    pg = ((uintptr_t)base + ctor_rva) & ~(uintptr_t)host_page_mask;
+    pe = ((uintptr_t)base + ctor_rva + a.len + host_page_mask) & ~(uintptr_t)host_page_mask;
+    if (mprotect( (void *)pg, pe - pg, PROT_READ | PROT_WRITE )) return;
+    memcpy( base + ctor_rva, a.buf, a.len );
+
+    pg = ((uintptr_t)base + vt_rva) & ~(uintptr_t)host_page_mask;
+    pe = ((uintptr_t)base + vt_rva + 31 * 8 + host_page_mask) & ~(uintptr_t)host_page_mask;
+    if (mprotect( (void *)pg, pe - pg, PROT_READ | PROT_WRITE )) return;
+    vt_rw = (ULONGLONG *)(base + vt_rva);
+    vt_rw[0]  = img_base + ctor_rva + off_dtor;
+    vt_rw[5]  = img_base + ctor_rva + off_malloc;
+    vt_rw[7]  = img_base + ctor_rva + off_realloc;
+    vt_rw[9]  = img_base + ctor_rva + off_free;
+    vt_rw[12] = img_base + ctor_rva + off_quant;
+    vt_rw[13] = img_base + ctor_rva + off_getsize;
+    vt_rw[14] = noop_va; /* Trim */
+    vt_rw[15] = noop_va; /* SetupTLSCachesOnCurrentThread */
+    vt_rw[16] = noop_va; /* ClearAndDisableTLSCachesOnCurrentThread */
+    vt_rw[17] = noop_va; /* MarkTLSCachesAsUsedOnCurrentThread */
+    vt_rw[18] = noop_va; /* MarkTLSCachesAsUnusedOnCurrentThread */
+    vt_rw[22] = noop_va; /* DumpAllocatorStats */
+
+    dprintf( 2, "[ue5-malloc] replaced FMallocBinned3 ctor=0x%x vt=0x%x (stub %zu B) -> KERNEL32 HeapAlloc/HeapFree "
+                "(MADEIRA_UE5_HEAP=0 disables)\n", ctor_rva, vt_rva, a.len );
 }
 #endif
 
@@ -26748,6 +27256,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                      debugstr_us(nt_name), ptr, (unsigned long)total_size );
     }
     ios_fft_arena_patch( ptr, nt, sec, total_size, nt_name );   /* ml1299 */
+    ios_ue5_binned3_patch( ptr, nt, sec, total_size, nt_name ); /* ue5-malloc */
 #endif
 
     /* set the image protections */
@@ -28021,6 +28530,19 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
                      cached_limit >> 20 ); }
             info->MmHighestPhysicalPage = max( 1, cached_limit / page_size );
         }
+        /* Opt-in override (upstream #718): madeira.cfg totalphys-force = N reports N MB
+         * even when N exceeds hw.memsize, for games that gate startup on a minimum RAM check. */
+        {
+            static long long forced_mb = -1;
+            if (forced_mb < 0)
+            {
+                forced_mb = madeira_cfg_int( "totalphys-force", 0 );
+                if (forced_mb > 0)
+                    dprintf( 2, "[totalphys-force] overriding reported physical memory -> %lld MB\n", forced_mb );
+            }
+            if (forced_mb > 0)
+                info->MmHighestPhysicalPage = max( 1, ((unsigned long long)forced_mb * 1024ull * 1024ull) / page_size );
+        }
     }
 #elif defined(_SC_PHYS_PAGES)
     LONG64 phys_pages = sysconf( _SC_PHYS_PAGES );
@@ -28946,6 +29468,9 @@ void ios_ea_reap_exited_thread( TEB *current )
     }
     if (!owned)
     {
+        static unsigned int not_owned_logs;
+        if (not_owned_logs++ < 8)
+            dprintf( 2, "[ea-thread-reap] caller teb=%p not owned by current pthread; no reap\n", current );
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
         return;
     }
@@ -29258,6 +29783,13 @@ static SIZE_T ios_thread_stack_floor(void)
     return 8 * 1024 * 1024;
 }
 
+static int ios_wow_stack_asked(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv( "MADEIRA_WOW_STACK_ASKED" ); on = !(e && e[0] == '0'); }
+    return on;
+}
+
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
@@ -29268,6 +29800,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     NTSTATUS status;
     sigset_t sigset;
     SIZE_T size;
+    SIZE_T asked_size;   /* [stack-floor-retry]: what the program asked for, before the 8 MB floor */
 
     {
         /* Owner-aware (X3): default stack sizes come from the calling
@@ -29280,6 +29813,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     size = max( reserve_size, commit_size );
     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+    asked_size = size;
 #ifdef WINE_IOS
     /* iOS-Madeira ml422 (#70): first CreateBrowser (ml421) died on a genuine
      * STACK_OVERFLOW — 256+ frames of libcef recursion ran a webhelper thread
@@ -29293,7 +29827,9 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
      * lazy, so untouched reserve pages never count against the 4096MB jetsam
      * footprint. If 8MB ALSO overflows, the [stack-ovf] three-window stack
      * fingerprint names the recursion cycle — chase that, not more size. */
-    if (guard_page && size < 8 * 1024 * 1024)
+    /* A 32-bit program: its native frames are on the separate 64-bit stack, and 8 MB per thread is a lot of its 2 GB (64
+     * threads: 512 MB). Off by default: env.MADEIRA_WOW_STACK_ASKED = 1 gives the 32-bit stack the size asked for. */
+    if (guard_page && size < 8 * 1024 * 1024 && !(limit_high && ios_wow_base() && ios_wow_stack_asked()))
     {
         /* madeira-bcd: MADEIRA_SMALL_STACK_EXES — see ios_thread_stack_floor */
         SIZE_T min_size = ios_thread_stack_floor();
@@ -29332,6 +29868,38 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
                        limit_low, limit_high, 0 );
+#ifdef WINE_IOS
+    /* [stack-floor-retry] (Tetris Effect, Mina the Hollower, Nov 16: 78-82 threads x 8 MB filled the
+     * 1.1 GB the emulator arena leaves on a phone; "[mmap-place] NO GAP FITS size=0x810000" then
+     * "[thr-create] FAILED at stack c0000017" and the game's DLLs fail with out of memory).
+     * The 8 MB floor (ml424) is only for Chromium. When the map has no room for the floored
+     * stack, give the thread what the program asked for (at least 2 MB, the same minimum
+     * MADEIRA_SMALL_STACK_EXES uses) instead of failing it. Runs only after a failure, so it
+     * cannot change a start that works. env.MADEIRA_STACK_FLOOR_RETRY = 0 turns it off. */
+    if (status == STATUS_NO_MEMORY && guard_page && asked_size < size)
+    {
+        const char *off = getenv( "MADEIRA_STACK_FLOOR_RETRY" );
+
+        if (!(off && off[0] == '0'))
+        {
+            SIZE_T small = ROUND_SIZE( 0, max( asked_size, IOS_SMALL_STACK_FLOOR ), granularity_mask );
+
+            if (small < size)
+            {
+                static int retried;
+                NTSTATUS first = status;
+
+                status = map_view( &view, NULL, small, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                                   limit_low, limit_high, 0 );
+                if (retried < 12 && ++retried <= 12)
+                    dprintf( 2, "[stack-floor-retry] #%d the 0x%lx stack found no room (status=0x%x); "
+                                "0x%lx %s\n", retried, (unsigned long)size, (unsigned int)first,
+                             (unsigned long)small, status ? "failed too" : "worked" );
+                if (!status) size = small;
+            }
+        }
+    }
+#endif
     if (status != STATUS_SUCCESS) goto done;
 
 #ifdef VALGRIND_STACK_REGISTER
@@ -29641,6 +30209,48 @@ struct thread_stack_info
     BOOL   is_wow;
 };
 
+/* Upstream 64751858 (issue #82): the 32-bit TEB holds guest addresses (host
+ * address minus the base of the program's window), while ptr is a host address.
+ * Comparing them directly meant the guard page of a 32-bit stack never matched
+ * its stack, returning STATUS_GUARD_PAGE_VIOLATION instead of
+ * STATUS_STACK_OVERFLOW. env.MADEIRA_WOW_STACK_OVERFLOW = 0 disables this fix.
+ * Also called on the Mach exception thread via is_inside_thread_stack_teb. */
+static int ios_wow_stack_overflow_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_WOW_STACK_OVERFLOW" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static BOOL ios_wow_thread_stack( WOW_TEB *wow_teb, void *ptr, struct thread_stack_info *stack )
+{
+    const struct ios_wow_window *w = ios_wow_stack_overflow_on() ? ios_wow_live_slot_for_addr( wow_teb ) : NULL;
+    ULONG_PTR base = w ? w->base : 0;
+    size_t min_guaranteed = max( page_size * (is_win64 ? 2 : 1), host_page_size );
+
+    stack->start = (char *)(base + wow_teb->DeallocationStack);
+    stack->limit = (char *)(base + wow_teb->Tib.StackLimit);
+    stack->end   = (char *)(base + wow_teb->Tib.StackBase);
+    stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
+    stack->is_wow = TRUE;
+    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+}
+
+static ULONG ios_wow_guest_stack_ptr( WOW_TEB *wow_teb, char *page )
+{
+    if (ios_wow_stack_overflow_on())
+    {
+        const struct ios_wow_window *w = ios_wow_live_slot_for_addr( wow_teb );
+        if (w && (ULONG_PTR)page >= w->base && (ULONG_PTR)page - w->base <= 0xffffffffull)
+            return (ULONG)((ULONG_PTR)page - w->base);
+    }
+    return PtrToUlong( page );
+}
+
 /***********************************************************************
  *           is_inside_thread_stack
  */
@@ -29658,12 +30268,7 @@ static BOOL is_inside_thread_stack( void *ptr, struct thread_stack_info *stack )
     if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
 
     if (!wow_teb) return FALSE;
-    stack->start = ULongToPtr( wow_teb->DeallocationStack );
-    stack->limit = ULongToPtr( wow_teb->Tib.StackLimit );
-    stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
-    stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
-    stack->is_wow = TRUE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    return ios_wow_thread_stack( wow_teb, ptr, stack );
 }
 
 
@@ -29691,7 +30296,7 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
     if (stack_info->is_wow)
     {
         WOW_TEB *wow_teb = get_wow_teb( NtCurrentTeb() );
-        wow_teb->Tib.StackLimit = PtrToUlong( page );
+        wow_teb->Tib.StackLimit = ios_wow_guest_stack_ptr( wow_teb, page );
     }
     else NtCurrentTeb()->Tib.StackLimit = page;
     return ret;
@@ -30056,13 +30661,16 @@ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *r
 static BOOL is_inside_thread_stack_teb( void *ptr, struct thread_stack_info *stack, TEB *teb )
 {
     size_t min_guaranteed = max( page_size * (is_win64 ? 2 : 1), host_page_size );
+    WOW_TEB *wow_teb;
 
     stack->start = teb->DeallocationStack;
     stack->limit = teb->Tib.StackLimit;
     stack->end   = teb->Tib.StackBase;
     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = FALSE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
+    if (!ios_wow_stack_overflow_on() || !(wow_teb = get_wow_teb( teb ))) return FALSE;
+    return ios_wow_thread_stack( wow_teb, ptr, stack );
 }
 
 static NTSTATUS grow_thread_stack_teb( char *page, struct thread_stack_info *stack_info, TEB *teb )
@@ -30083,7 +30691,12 @@ static NTSTATUS grow_thread_stack_teb( char *page, struct thread_stack_info *sta
         mprotect_range( page, stack_info->guaranteed, 0, 0 );
         ret = STATUS_STACK_OVERFLOW;
     }
-    teb->Tib.StackLimit = page;
+    if (stack_info->is_wow)
+    {
+        WOW_TEB *wow_teb = get_wow_teb( teb );
+        wow_teb->Tib.StackLimit = ios_wow_guest_stack_ptr( wow_teb, page );
+    }
+    else teb->Tib.StackLimit = page;
     return ret;
 }
 
@@ -31461,7 +32074,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )))
+        else if (ios_commit_guard_clear( base, size, protect ), !(status = set_protection( view, base, size, protect )))
         {
             unsigned int sv = 0;
             ios_swap_init();
@@ -33057,15 +33670,23 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
                         if (grsp >= 0x10000 && !(grsp & 7)
                             && find_view( (const void *)(uintptr_t)grsp, 0x1000 ))
                         {
-                            const uint64_t *gs = (const uint64_t *)(uintptr_t)grsp;
+                            /* Use vm_read_overwrite so a PROT_NONE guard page at
+                             * stack top (e.g. grsp == StackBase) never faults mid-syscall. */
+                            uint64_t gs[256];
+                            mach_vm_size_t got = 0;
                             int g, gh = 0;
-                            for (g = 0; g < 256 && gh < 12; g++)
+                            if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)grsp,
+                                                        sizeof(gs), (mach_vm_address_t)gs, &got ) == KERN_SUCCESS)
                             {
-                                uint64_t v = gs[g];
-                                if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
-                                dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
-                                         bigres_n, g * 8, (unsigned long long)v );
-                                gh++;
+                                int n = (int)(got / sizeof(uint64_t));
+                                for (g = 0; g < n && gh < 12; g++)
+                                {
+                                    uint64_t v = gs[g];
+                                    if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
+                                    dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
+                                             bigres_n, g * 8, (unsigned long long)v );
+                                    gh++;
+                                }
                             }
                         }
                     }
@@ -35126,15 +35747,23 @@ retry_code_carve_reuse:
                         if (grsp >= 0x10000 && !(grsp & 7)
                             && find_view( (const void *)(uintptr_t)grsp, 0x1000 ))
                         {
-                            const uint64_t *gs = (const uint64_t *)(uintptr_t)grsp;
+                            /* Use vm_read_overwrite so a PROT_NONE guard page at
+                             * stack top (e.g. grsp == StackBase) never faults mid-syscall. */
+                            uint64_t gs[256];
+                            mach_vm_size_t got = 0;
                             int g, gh = 0;
-                            for (g = 0; g < 256 && gh < 12; g++)
+                            if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)grsp,
+                                                        sizeof(gs), (mach_vm_address_t)gs, &got ) == KERN_SUCCESS)
                             {
-                                uint64_t v = gs[g];
-                                if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
-                                dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
-                                         bigres_n, g * 8, (unsigned long long)v );
-                                gh++;
+                                int n = (int)(got / sizeof(uint64_t));
+                                for (g = 0; g < n && gh < 12; g++)
+                                {
+                                    uint64_t v = gs[g];
+                                    if (v < 0x7300000000ULL || v >= 0x7400000000ULL) continue;
+                                    dprintf( 2, "[bigres]   guest#%u rsp+0x%x: 0x%llx\n",
+                                             bigres_n, g * 8, (unsigned long long)v );
+                                    gh++;
+                                }
                             }
                         }
                     }

@@ -45,6 +45,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <sys/sysctl.h>
+#include "ios_store_decode.h"   /* Backport gen-store-1: generic AArch64 store decoder (MADEIRA_GEN_STORE=1) */
 
 /* iOS-Madeira ml674: XZR/WZR AS A STORE SOURCE MUST READ ZERO.
  *
@@ -6166,6 +6167,52 @@ static void *ios_mach_exception_thread( void *arg )
                                          (unsigned long long)base, (unsigned long long)casp_rw );
                         }
                     }
+                    /* Backport gen-store-1: fallback generic AArch64 store decoder before
+                     * giving up with [store-undecoded]. Opt-in via MADEIRA_GEN_STORE=1. */
+                    if (!emulated && !anon_cas_handoff && !watch_hit)
+                    {
+                        static int gs_on = -1;
+                        if (gs_on < 0)
+                        {
+                            const char *ge = getenv( "MADEIRA_GEN_STORE" );
+                            gs_on = (ge && ge[0] == '1' && !ge[1]) ? 1 : 0;
+                            dprintf( STDERR_FILENO, "[gen-store] rev=gen-store-1 %s\n",
+                                     gs_on ? "on (MADEIRA_GEN_STORE=1)" : "off" );
+                        }
+                        if (gs_on)
+                        {
+                            struct ios_gen_store gs;
+                            uint64_t gx[32];
+                            unsigned char gv[32][16];
+                            int gi;
+                            for (gi = 0; gi < 29; gi++) gx[gi] = state.__x[gi];
+                            gx[29] = state.__fp; gx[30] = state.__lr; gx[31] = state.__sp;
+                            memset( gv, 0, sizeof(gv) );
+                            if (have_neon) memcpy( gv, neon_state.__v, sizeof(gv) );
+                            const int gs_simd = (insn & 0x04000000u) || (insn & 0x3f000000u) == 0x0c000000u ||
+                                                (insn & 0x3f000000u) == 0x0d000000u;
+                            if ((have_neon || !gs_simd) &&
+                                ios_gen_store_decode( insn, gx, (const unsigned char (*)[16])gv, &gs ) &&
+                                fault_addr >= gs.ea && fault_addr - gs.ea < gs.size &&
+                                ios_alias_write( (uintptr_t)gs.ea, gs.data, gs.size, &alias_fault, honor_guest_prot ))
+                            {
+                                static int gs_n;
+                                if (gs.wb)
+                                {
+                                    if (gs.rn == 31) state.__sp = gs.base_new;
+                                    else if (gs.rn == 30) state.__lr = gs.base_new;
+                                    else if (gs.rn == 29) state.__fp = gs.base_new;
+                                    else state.__x[gs.rn] = gs.base_new;
+                                }
+                                emulated = 1;
+                                if (gs_n++ < 16)
+                                    dprintf( STDERR_FILENO,
+                                             "[gen-store] rev=gen-store-1 #%d insn=0x%08x kind=%s ea=0x%llx size=%u wb=%d pc=0x%llx\n",
+                                             gs_n, insn, gs.kind, (unsigned long long)gs.ea, gs.size, gs.wb,
+                                             (unsigned long long)fault_pc );
+                            }
+                        }
+                    }
                     if (!emulated && alias_fault && honor_guest_prot)
                     {
                         fault_addr = alias_fault;
@@ -10394,7 +10441,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                     {
                         uint64_t f = hsp, caller = 0, prev_f = 0;
                         unsigned depth = 0;
-                        for (; depth < 65536; depth++, f += 0x20)
+                        for (; depth < 300000; depth++, f += 0x20)
                         {
                             uint64_t lr = 0;
                             if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(f + 0x18),
@@ -10408,7 +10455,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                                  caller ? "" : "<not reached> ", (unsigned long long)caller,
                                  (unsigned long long)prev_f, (unsigned long long)rcx,
                                  (unsigned long long)hsp,
-                                 (depth >= 65536) ? "  (hit 65536-frame cap — caller NOT found, not absent)" : "" );
+                                 (depth >= 300000) ? "  (hit 300000-frame cap — caller NOT found, not absent)" : "" );
                     }
                 }
             }
@@ -11030,6 +11077,41 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
 
 
 /***********************************************************************
+ *           ios_kcb_early_uxtheme  (kcb-early-uxtheme, New Scan, 2026-12-24)
+ *
+ * TRUE for the NtUserInitBuiltinClasses callback of an x64/ARM64EC child that
+ * still has the table it cloned from an aarch64 session.  The session's own
+ * aarch64 user32 would run on the child's thread, load the child's uxtheme
+ * and call its IsThemeActive, an x64 entry, as ARM code: 0xc000001d at
+ * uxtheme.dll+0x304f4, called from user32.dll+0x210f0 (Minecraft Dungeons II
+ * and 10 more games' reports, Dec 24).  All this callback does is load
+ * uxtheme, and the fault already ended it, so refusing it loses nothing.
+ * Off: env.MADEIRA_KCB_EARLY_UXTHEME = 0.
+ */
+#define IOS_USER_INIT_BUILTIN_CLASSES 13   /* NtUserInitBuiltinClasses, wine/include/ntuser.h */
+
+static BOOL ios_kcb_early_uxtheme( ULONG id )
+{
+    extern PEB *peb;   /* the session's */
+    static int on = -1;
+    PEB *cur = NtCurrentTeb()->Peb;
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS *nt;
+
+    if (id != IOS_USER_INIT_BUILTIN_CLASSES || !peb || cur == peb) return FALSE;
+    if (!cur->KernelCallbackTable || cur->KernelCallbackTable != peb->KernelCallbackTable) return FALSE;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_KCB_EARLY_UXTHEME" );   /* env.MADEIRA_KCB_EARLY_UXTHEME = 0 turns it off */
+        on = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!on || !(dos = cur->ImageBaseAddress) || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    nt = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64;
+}
+
+
+/***********************************************************************
  *           KeUserModeCallback
  */
 NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len )
@@ -11040,6 +11122,15 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
 
     if ((char *)ntdll_get_thread_data()->kernel_stack + min_kernel_stack > (char *)&frame)
         return STATUS_STACK_OVERFLOW;
+
+    if (ios_kcb_early_uxtheme( id ))
+    {
+        dprintf( 2, "[kcb-table] tid=%04x peb=%p id=%u refused: still the session's callback table "
+                 "(user32 not started in this x64 process) rev=kcb-early-uxtheme-1\n",
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                 (void *)NtCurrentTeb()->Peb, id );
+        return STATUS_NOT_IMPLEMENTED;
+    }
 
     stack->args = stack->args_data;
     stack->len  = len;
@@ -16458,7 +16549,7 @@ bus_fatal:
             {
                 uint64_t f = bsp, caller = 0, cframe = 0;
                 unsigned depth = 0;
-                for (; depth < 65536; depth++, f += 0x20)
+                for (; depth < 300000; depth++, f += 0x20)
                 {
                     uint64_t lr = 0;
                     if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(f + 0x18),
@@ -16471,7 +16562,7 @@ bus_fatal:
                          n, (unsigned long long)lr0, depth,
                          caller ? "" : "<not reached> ", (unsigned long long)caller,
                          (unsigned long long)cframe, siginfo->si_addr, pc, (unsigned long long)bsp,
-                         (depth >= 65536) ? "  (hit cap — caller NOT found, not absent)" : "" );
+                         (depth >= 300000) ? "  (hit cap — caller NOT found, not absent)" : "" );
             }
         }
     }

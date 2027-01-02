@@ -36,6 +36,7 @@ func L(_ text: String) -> String {
 enum DeviceLoadDiagnostics {
     private static var lastReport = 0.0
     private static var timer: Timer?
+    static var isActive: Bool { timer != nil }
     /// Opt-in (env.MADEIRA_DEVICE_STATS = 1): a line every 10 s during every
     /// session is a diagnostic, so it is off by default.
     static func start() {
@@ -1121,6 +1122,11 @@ final class LibraryModel: ObservableObject {
     @Published var overlayFields = ["FPS", "Frame time", "RAM", "Battery"]
     private var launchPresent: UInt64 = 0
     private var launchSurface: UInt64 = 0
+    /// fix/gpt-audit-20261227: a game started inside the Wine desktop. The
+    /// explorer desktop presents its first frame long before the game window
+    /// exists, so a surface present must not end the starting screen at once
+    /// (empty-desktop race); D3D presents still end it immediately.
+    private var launchInDesktop = false
     private var launchStarted = Date()
     /// Read by the starting screen for its elapsed-time line.
     var launchStartedAt: Date { launchStarted }
@@ -1798,6 +1804,7 @@ final class LibraryModel: ObservableObject {
         Self.sessionsThisRun += 1
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchStalled = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
+        launchInDesktop = entry.runsInDesktop
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
         // A disappearing SwiftUI HUD does not always deliver onDisappear on
         // iOS 15 when the session body replaces the library. Never keep a stale hit region.
@@ -1858,8 +1865,13 @@ final class LibraryModel: ObservableObject {
         } else if launching {
             if madeira_frame_count() >= launchPresent + 3 {
                 showGameView(reason: "present")
-            } else if winios_surface_present_count() > launchSurface {
-                showGameView(reason: "surface")
+            } else if winios_surface_present_count() > launchSurface
+                        && (!launchInDesktop || Date().timeIntervalSince(launchStarted) > 12) {
+                // Desktop-mode: the surface that presented first is usually the
+                // empty explorer desktop, not the game. Give the game window a
+                // grace period; a pure-GDI game still reveals via surface after
+                // it, and launchSlow offers the manual button at 30 s.
+                showGameView(reason: launchInDesktop ? "surface-desktop-grace" : "surface")
             } else if Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
             if !launchStalled, Date().timeIntervalSince(launchStarted) > 90 {
                 launchStalled = true
@@ -2039,6 +2051,7 @@ final class LibraryModel: ObservableObject {
     /// wineserver are gone, but a Dock start leaves a Desktop session running.
     func abortSession(_ reason: String) {
         guard current != nil else { return }
+        winios_close_desktop()
         finish()
         error = reason
     }
@@ -5948,7 +5961,7 @@ struct LibraryHUD: View {
                         model.toggleLaunchLogs()
                     }
                     if dockStart.holding {
-                        launchGlyph(L("Show desktop"), "macwindow") { dockStart.showDesktop(model) }
+                        launchGlyph(L("Show desktop"), "macwindow", on: dockStart.attention) { dockStart.showDesktop(model) }
                             .accessibilityHint(L("Shows the Windows desktop"))
                     }
                 }.modifier(LaunchEntrance(visible: launchVisible, step: 3, still: curtained))
@@ -5999,7 +6012,7 @@ struct LibraryHUD: View {
                         model.toggleLaunchLogs()
                     }
                     if dockStart.holding {
-                        launchGlyph(L("Show desktop"), "macwindow") { dockStart.showDesktop(model) }
+                        launchGlyph(L("Show desktop"), "macwindow", on: dockStart.attention) { dockStart.showDesktop(model) }
                             .accessibilityHint(L("Shows the Windows desktop"))
                     }
                     if model.launchSlow && !dockStart.holding {
@@ -6599,11 +6612,15 @@ struct LibraryMetrics: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(parts.joined(separator: ", "))
             .onAppear {
-                lastCount = madeira_shown_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
+                lastCount = madeira_shown_frame_count(); lastTime = Date()
+                UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery") || DeviceLoadDiagnostics.isActive
                 applyGPUMeter()
             }
             .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
-            .onChange(of: model.overlayFields) { _ in applyGPUMeter() }
+            .onChange(of: model.overlayFields) { _ in
+                UIDevice.current.isBatteryMonitoringEnabled = model.overlayFields.contains("Battery") || DeviceLoadDiagnostics.isActive
+                applyGPUMeter()
+            }
             .onReceive(ticks) { now in
                 tick += 1
                 guard tick % max(1, Int((refresh / 0.5).rounded())) == 0 else { return }
@@ -6615,10 +6632,15 @@ struct LibraryMetrics: View {
                 // 0.1% needs more frames: thirty seconds (the ring holds 2048).
                 if model.overlayFields.contains("0.1% lows") { pointOneLow = FrameTimes.pointOnePercentLow(FrameTimes.read(windowMs: 30_000).intervals) }
                 if model.overlayFields.contains("Frame time") { frameMs = FrameTimes.current(windowMs: UInt32(max(0.5, refresh) * 1000)) }
-                var info = task_vm_info_data_t(); var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
-                let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size) } }
-                if result == KERN_SUCCESS { memory = Int(info.phys_footprint / 1048576) }
-                battery = UIDevice.current.batteryLevel < 0 ? -1 : Int(UIDevice.current.batteryLevel * 100)
+                if model.overlayFields.contains("RAM") {
+                    var info = task_vm_info_data_t(); var size = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+                    let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(size)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &size) } }
+                    if result == KERN_SUCCESS { memory = Int(info.phys_footprint / 1048576) }
+                }
+                if model.overlayFields.contains("Battery") {
+                    let level = UIDevice.current.batteryLevel
+                    battery = level < 0 ? -1 : Int(level * 100)
+                }
                 let state = ProcessInfo.processInfo.thermalState
                 if state != thermal {
                     LogStore.shared.log("[thermal] \(DeviceLoadDiagnostics.thermalName(thermal)) -> \(DeviceLoadDiagnostics.thermalName(state)) at \(String(format: "%.0f", fps)) FPS")

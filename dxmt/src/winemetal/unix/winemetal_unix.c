@@ -1216,7 +1216,14 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
   desc.arrayLength = info->array_length;
   desc.mipmapLevelCount = info->mipmap_level_count;
   desc.sampleCount = info->sample_count;
-  desc.usage = (MTLTextureUsage)info->usage;
+  MTLTextureUsage usage = (MTLTextureUsage)info->usage;
+  if (@available(iOS 17.0, macOS 14.0, *)) {
+  } else {
+    /* MTLTextureUsageShaderAtomic (0x20) requires iOS 17 / macOS 14; older
+     * Metal drivers assert with "MTLTextureUsage has unknown bits 0x20". */
+    usage &= ~(MTLTextureUsage)WMTTextureUsageShaderAtomic;
+  }
+  desc.usage = usage;
   desc.resourceOptions = madeira_cpu_cache_mode((MTLResourceOptions)info->options);
 };
 
@@ -1261,6 +1268,27 @@ _MTLDevice_newTexture(void *obj) {
   struct WMTTextureInfo *info = params->info.ptr;
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+
+/* dxmt-mtl-tex-fail: ported from BCD 0.1.1023 tools/patch-winemetal-mtl-tex-fail.py, Copyright 2026 thebcd69 (BCD), GPL-3.0-only, see LICENSE-BCD.md; modified for Madeira 2026-12-21. */
+  /* madeira-bcd: mtl-tex-fail (night round 2026-11-11, G10 S9: The Witness, Tomb Raider, Transformers, Danganronpa): Metal's descriptor validation
+   * aborts the process (SIGABRT, not an exception) on a size beyond the device's limit; refuse the sizes no Apple GPU accepts. */
+  if (desc.textureType != MTLTextureTypeTextureBuffer &&
+      (desc.width > 32768 || desc.height > 32768 || desc.depth > 2048 || desc.arrayLength > 2048) &&
+      getenv("DXMT_MTL_TEX_FAIL") && !strcmp(getenv("DXMT_MTL_TEX_FAIL"), "1")) {   /* off unless 1 */
+    static unsigned madeira_tex_refused;
+    unsigned n = __atomic_add_fetch(&madeira_tex_refused, 1, __ATOMIC_RELAXED);
+    if (n <= 8 || (n & (n - 1)) == 0)
+      fprintf(stderr, "[mtl-tex-fail] #%u: refused %lux%lux%lu (array %lu, mips %lu, format %lu, type %lu, usage 0x%lx): "
+              "Metal aborts on a size above every Apple GPU's limit (32768; 3D depth and array length 2048)\n",
+              n, (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.arrayLength,
+              (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+              (unsigned long)desc.usage);
+    params->ret = 0;
+    info->gpu_resource_id = 0;
+    info->mach_port = 0;
+    [desc release];
+    return STATUS_SUCCESS;
+  }
 
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
   params->ret = (obj_handle_t)ret;
@@ -1365,8 +1393,40 @@ _MTLTexture_newTextureView(void *obj) {
                              levels:NSMakeRange(params->level_start, params->level_count)
                              slices:NSMakeRange(params->slice_start, params->slice_count)
                             swizzle:to_metal_swizzle(params->swizzle, params->format)];
+  if (!ret) {
+    /* fix/gpt-audit-20261227: a nil view was handed back unchecked, so draws
+     * sampled nothing with no log at all (TYPELESS linear physical texture +
+     * sRGB SRV view is the suspect shape on iOS 15.6). Log the exact request
+     * (rate-limited) and fall back to a view in the parent's physical format
+     * with clamped level/slice ranges: wrong gamma beats invisible. */
+    static unsigned view_nil_n;
+    unsigned vn = __atomic_fetch_add(&view_nil_n, 1, __ATOMIC_RELAXED);
+    if (vn < 12 || (vn & 0xff) == 0)
+      fprintf(stderr, "[tex-view-nil] #%u parent_fmt=%lu req_fmt=%u type=%u levels=%u+%u (parent %lu) slices=%u+%u (parent %lu)\n",
+              vn, (unsigned long)[texture pixelFormat], (unsigned)params->format,
+              (unsigned)params->texture_type, params->level_start, params->level_count,
+              (unsigned long)[texture mipmapLevelCount], params->slice_start,
+              params->slice_count, (unsigned long)[texture arrayLength]);
+    NSUInteger plevels = [texture mipmapLevelCount];
+    NSUInteger pslices = [texture arrayLength];
+    NSUInteger l0 = params->level_start < plevels ? params->level_start : (plevels ? plevels - 1 : 0);
+    NSUInteger lc = params->level_count;
+    if (l0 + lc > plevels) lc = plevels - l0;
+    if (!lc) lc = 1;
+    NSUInteger s0 = params->slice_start < pslices ? params->slice_start : (pslices ? pslices - 1 : 0);
+    NSUInteger sc = params->slice_count;
+    if (s0 + sc > pslices) sc = pslices - s0;
+    if (!sc) sc = 1;
+    ret = [texture newTextureViewWithPixelFormat:[texture pixelFormat]
+                                     textureType:(MTLTextureType)params->texture_type
+                                          levels:NSMakeRange(l0, lc)
+                                          slices:NSMakeRange(s0, sc)
+                                         swizzle:to_metal_swizzle(params->swizzle, params->format)];
+    if (!ret && (vn < 12 || (vn & 0xff) == 0))
+      fprintf(stderr, "[tex-view-nil] #%u physical-format fallback also nil\n", vn);
+  }
   params->ret = (obj_handle_t)ret;
-  params->gpu_resource_id = madeira_gpu_resource_id(ret);
+  params->gpu_resource_id = ret ? madeira_gpu_resource_id(ret) : 0;
   return STATUS_SUCCESS;
 }
 
@@ -2058,9 +2118,22 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
+static __unsafe_unretained id g_valid_compute_pso_encoder = nil;
+static __unsafe_unretained id g_nil_compute_pso_encoder = nil;
+static __unsafe_unretained id g_valid_render_pso_encoder = nil;
+static __unsafe_unretained id g_nil_render_pso_encoder = nil;
+
 static NTSTATUS
 _MTLCommandEncoder_endEncoding(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
+  if (g_valid_compute_pso_encoder == (id)params->handle)
+    g_valid_compute_pso_encoder = nil;
+  if (g_nil_compute_pso_encoder == (id)params->handle)
+    g_nil_compute_pso_encoder = nil;
+  if (g_valid_render_pso_encoder == (id)params->handle)
+    g_valid_render_pso_encoder = nil;
+  if (g_nil_render_pso_encoder == (id)params->handle)
+    g_nil_render_pso_encoder = nil;
   if (wmtr_enabled()) {
     struct rm_arg_handle a = { params->handle };
     wmtr_call(RM_OP_END_ENCODING, &a, sizeof a, 0, 0, 0);
@@ -2281,6 +2354,7 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
       }
     }
     descriptor.vertexDescriptor = vdesc;
+    [vdesc release];   /* descriptor copies vdesc; alloc/init above leaked it */
   }
 
   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
@@ -2904,18 +2978,39 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       break;
     case WMTComputeCommandDispatch: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreadgroups:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
               threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchThreads: {
       struct wmtcmd_compute_dispatch *body = (struct wmtcmd_compute_dispatch *)next;
+      if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreads:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
           threadsPerThreadgroup:threadgroup_size];
       break;
     }
     case WMTComputeCommandDispatchIndirect: {
       struct wmtcmd_compute_dispatch_indirect *body = (struct wmtcmd_compute_dispatch_indirect *)next;
+      if (g_nil_compute_pso_encoder == encoder) break;
+      if (g_valid_compute_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping compute dispatch on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                                  indirectBufferOffset:body->indirect_args_offset
                                 threadsPerThreadgroup:threadgroup_size];
@@ -2923,7 +3018,19 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTComputeCommandSetPSO: {
       struct wmtcmd_compute_setpso *body = (struct wmtcmd_compute_setpso *)next;
+      if (!body->pso) {
+        static unsigned skipped;
+        if (skipped++ < 8)
+          fprintf(stderr, "[winemetal] skipping nil compute PSO (prevents AGXMetal13_3 deadlock)\n");
+        g_nil_compute_pso_encoder = encoder;
+        if (g_valid_compute_pso_encoder == encoder)
+          g_valid_compute_pso_encoder = nil;
+        break;
+      }
       [encoder setComputePipelineState:(id<MTLComputePipelineState>)body->pso];
+      g_valid_compute_pso_encoder = encoder;
+      if (g_nil_compute_pso_encoder == encoder)
+        g_nil_compute_pso_encoder = nil;
       threadgroup_size.width = body->threadgroup_size.width;
       threadgroup_size.height = body->threadgroup_size.height;
       threadgroup_size.depth = body->threadgroup_size.depth;
@@ -3173,7 +3280,19 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
+      if (!body->pso) {
+        static unsigned skipped;
+        if (skipped++ < 8)
+          fprintf(stderr, "[winemetal] skipping nil render PSO (prevents AGXMetal13_3 deadlock)\n");
+        g_nil_render_pso_encoder = encoder;
+        if (g_valid_render_pso_encoder == encoder)
+          g_valid_render_pso_encoder = nil;
+        break;
+      }
       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      g_valid_render_pso_encoder = encoder;
+      if (g_nil_render_pso_encoder == encoder)
+        g_nil_render_pso_encoder = nil;
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -3195,6 +3314,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDraw: {
       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
                   vertexStart:body->vertex_start
@@ -3205,6 +3331,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDrawIndexed: {
       struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
       wmt_stale_check(body->index_buffer, "draw index buffer");
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
@@ -3219,6 +3352,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDrawIndirect: {
       struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
       wmt_stale_check(body->indirect_args_buffer, "draw indirect args");
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
@@ -3228,6 +3368,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDrawIndexedIndirect: {
       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       atomic_fetch_add_explicit(&g_madeira_draw_calls, 1, memory_order_relaxed);
       wmt_stale_check(body->index_buffer, "draw index buffer");
       wmt_stale_check(body->indirect_args_buffer, "draw indirect args");
@@ -3241,6 +3388,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDrawMeshThreadgroups: {
       struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       /* DXIL tessellation draws carry the object threadgroup memory the
        * converter's draw helpers set (see struct wmtcmd_render_draw_meshthreadgroups). */
       if (body->reserved[1] == 0x7e55 && body->reserved[0])
@@ -3262,6 +3416,13 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
       struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
           (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder) break;
+      if (g_valid_render_pso_encoder != encoder) {
+        static unsigned skipped_unbound;
+        if (skipped_unbound++ < 8)
+          fprintf(stderr, "[winemetal] skipping render draw on encoder %p with no bound PSO\n", encoder);
+        break;
+      }
       /* madeira-bcd: DXIL tessellation, indirect (same marker as the direct draw) */
       if (body->reserved[1] == 0x7e55 && body->reserved[0])
         [encoder setObjectThreadgroupMemoryLength:body->reserved[0] atIndex:0];
@@ -3288,6 +3449,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDXMTGeometryDraw: {
       struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
@@ -3296,6 +3458,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDXMTGeometryDrawIndexed: {
       struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->index_buffer, "gs index buffer");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
@@ -3306,6 +3469,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDXMTGeometryDrawIndirect: {
       struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->indirect_args_buffer, "gs indirect args");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer offset:body->indirect_args_offset atIndex:21];
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
@@ -3318,6 +3482,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
       struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->index_buffer, "gs index buffer");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
       wmt_stale_check(body->indirect_args_buffer, "gs indirect args");
@@ -3331,6 +3496,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDXMTTessellationMeshDraw: {
       struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
@@ -3339,6 +3505,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandDXMTTessellationMeshDrawIndexed: {
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->index_buffer, "gs index buffer");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:21];
@@ -3350,6 +3517,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
 
     case WMTRenderCommandDXMTTessellationMeshDrawIndirect: {
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->indirect_args_buffer, "gs indirect args");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer offset:body->indirect_args_offset atIndex:21];
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->dispatch_args_buffer
@@ -3362,6 +3530,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: {
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *)next;
+      if (g_nil_render_pso_encoder == encoder || g_valid_render_pso_encoder != encoder) break;
       wmt_stale_check(body->index_buffer, "gs index buffer");
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer offset:body->index_buffer_offset atIndex:20];
       wmt_stale_check(body->indirect_args_buffer, "gs indirect args");
@@ -5764,6 +5933,19 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
 }
 #endif
 
+/* madeira [edr-defaults]: on iOS the two display queries below left most of their answer unwritten, so the
+ * presenter scaled a PQ (HDR10) picture by whatever was on the stack and DXGI and NVAPI reported random display
+ * primaries. On by default: an sRGB (BT.709, D65) display with no headroom is reported. 0: as before. */
+static int
+madeira_edr_defaults(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("MADEIRA_DXMT_EDR_DEFAULTS");
+    on = (e && *e == '0') ? 0 : 1;
+  }
+  return on;
+}
+
 static NTSTATUS
 _WMTGetDisplayDescription(void *obj) {
   struct unixcall_generic_obj_ptr_noret *params = obj;
@@ -5773,6 +5955,16 @@ _WMTGetDisplayDescription(void *obj) {
   desc_out->maximum_edr_color_component_value = 1.0;
   desc_out->maximum_reference_edr_color_component_value = 0.0;
   desc_out->maximum_potential_edr_color_component_value = 1.0;
+  if (madeira_edr_defaults()) {
+    desc_out->red_primaries[0] = 0.64f;
+    desc_out->red_primaries[1] = 0.33f;
+    desc_out->green_primaries[0] = 0.30f;
+    desc_out->green_primaries[1] = 0.60f;
+    desc_out->blue_primaries[0] = 0.15f;
+    desc_out->blue_primaries[1] = 0.06f;
+    desc_out->white_points[0] = 0.3127f;
+    desc_out->white_points[1] = 0.3290f;
+  }
 #else
   CGDirectDisplayID display_id = params->handle;
   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
@@ -5928,6 +6120,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
     ios_frame_game_tick();
 
   params->version = 0;
+  if (madeira_edr_defaults()) {
+    params->colorspace = WMTColorSpaceSRGB;
+    params->edr_value.maximum_edr_color_component_value = 1.0;
+    params->edr_value.maximum_potential_edr_color_component_value = 1.0;
+  }
 #if TARGET_OS_IOS
   (void)layer;
   return STATUS_SUCCESS;
@@ -7556,7 +7753,14 @@ static NTSTATUS _madeira_ctl(void *args) {
     foot = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt) == KERN_SUCCESS
                ? (uint64_t)vmi.phys_footprint : 0;
     avail = madeira_avail_memory(foot);
-    if (!avail) break;
+    /* headroom-zero. From the BCD fork by thebcd69 (tools/patch-winemetal-headroom-zero.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24.
+     * Zero headroom after a valid local reading is pressure.
+     * Keep it distinct from an unavailable metric so auto clamp can recover. */
+    static atomic_bool headroom_measured;
+    if (avail)
+      atomic_store_explicit(&headroom_measured, true, memory_order_relaxed);
+    else if (!foot || !atomic_load_explicit(&headroom_measured, memory_order_relaxed))
+      break;
     a->len = avail;
     a->ptr = foot;
     a->ret = 1;
@@ -7747,7 +7951,14 @@ _MTLDevice_newPlacementHeap(void *obj) {
     hd.type = MTLHeapTypePlacement;
     hd.size = params->size;
     hd.storageMode = ((params->options & 0x30) == WMTResourceStorageModePrivate) ? MTLStorageModePrivate : MTLStorageModeShared;
-    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    { /* heap-untracked. From the BCD fork by thebcd69 (tools/patch-winemetal-heap-untracked.py, GPL-3.0; see LICENSE-BCD.md), changed for Madeira 2026-12-24. */
+      static int untracked = -1, said;
+      if (untracked < 0) untracked = madeira_cfg_int("heap-untracked", 0) > 0;
+      hd.hazardTrackingMode = untracked ? MTLHazardTrackingModeUntracked : MTLHazardTrackingModeTracked;
+      if (untracked && said++ < 3)
+        fprintf(stderr, "[heap-untracked] placement heap %llu MB: hazard tracking OFF (madeira.cfg heap-untracked = 1; "
+                        "the D3D12 runtime's encoder fences order its work)\n", (unsigned long long)(params->size >> 20));
+    }
     params->ret = (obj_handle_t)[(id<MTLDevice>)params->device newHeapWithDescriptor:hd];
     [hd release];
   }

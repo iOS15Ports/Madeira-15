@@ -59,6 +59,10 @@ extern BOOL winios_pProcessEvents( DWORD mask ) __attribute__((weak));
 extern void winios_pSetCursor( HWND hwnd, HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyCursorIcon( HCURSOR cursor ) __attribute__((weak));
 extern void winios_pDestroyWindow( HWND hwnd ) __attribute__((weak));
+/* sysparams_ios.c, display-follow-borderless */
+extern int ios_display_follow_enabled(void);
+extern void ios_display_follow_window( HWND hwnd, UINT swp_flags, const RECT *visible );
+extern void ios_display_follow_window_gone( HWND hwnd );
 extern UINT winios_pShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp ) __attribute__((weak));
 extern void winios_pWindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                       const struct window_rects *new_rects, struct window_surface *surface ) __attribute__((weak));
@@ -489,6 +493,7 @@ int winios_drv_post_restore( HWND hwnd )
 int winios_click_focus( HWND hwnd, const char *why )
 {
     static int enabled = -1;
+    static int click_activate = -1;
     static LONG logged;
     GUITHREADINFO info;
     HWND root, focus;
@@ -499,16 +504,30 @@ int winios_click_focus( HWND hwnd, const char *why )
         const char *e = getenv( "MADEIRA_CLICK_FOCUS" );  /* 0: a tap or click on an active window leaves its keyboard focus as it is */
         enabled = !(e && e[0] == '0' && !e[1]);
     }
-    if (!enabled || !hwnd) return 0;
+    if (click_activate < 0)
+    {
+        const char *e = getenv( "MADEIRA_CLICK_ACTIVATE" );
+        click_activate = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!hwnd) return 0;
     if (!(root = NtUserGetAncestor( hwnd, GA_ROOT ))) return 0;
     if (get_window_thread( root, NULL ) != GetCurrentThreadId()) return 0;
     info.cbSize = sizeof(info);
     if (!NtUserGetGUIThreadInfo( GetCurrentThreadId(), &info )) return 0;
     if (info.hwndActive != root) return 0;
     if (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE)) return 0;
-    if (info.hwndFocus && NtUserGetAncestor( info.hwndFocus, GA_ROOT ) == root) return 0;
     style = get_window_long( root, GWL_STYLE );
     if (style & (WS_MINIMIZE | WS_DISABLED)) return 0;
+
+    /* If a direct click landed on a top-level window that is already its
+     * thread's active window (so process_mouse_message skipped WM_MOUSEACTIVATE)
+     * while nobody or another process holds foreground, promote it cleanly. */
+    if (click_activate && hwnd == root && why && !strcmp( why, "click" ) &&
+        NtUserGetForegroundWindow() != root)
+        set_foreground_window( root, TRUE, TRUE );
+
+    if (!enabled) return 0;
+    if (info.hwndFocus && NtUserGetAncestor( info.hwndFocus, GA_ROOT ) == root) return 0;
 
     NtUserSetFocus( root );
     focus = get_focus();
@@ -1422,6 +1441,7 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
                                            const struct window_rects *new_rects, struct window_surface *surface )
 {
     ios_note_fullscreen_show( hwnd, swp_flags, &new_rects->visible );
+    if (ios_display_follow_enabled()) ios_display_follow_window( hwnd, swp_flags, &new_rects->visible );
 
     /* desktop mode, or a top-level window in game mode (Winios.m draws it
      * in its transparent game-mode overlay, never the desktop backdrop that
@@ -2554,6 +2574,13 @@ static BOOL load_desktop_driver( HWND hwnd )
  * Each entry point simply loads the real driver and chains to it.
  */
 
+/* display-follow-borderless: the monitor gets its size back before Winios.m's own pDestroyWindow runs */
+static void winios_drv_destroy_window( HWND hwnd )
+{
+    ios_display_follow_window_gone( hwnd );
+    if (winios_pDestroyWindow) winios_pDestroyWindow( hwnd );
+}
+
 static void load_display_driver(void)
 {
     USEROBJECTFLAGS flags;
@@ -2582,7 +2609,8 @@ static void load_display_driver(void)
          * and SET_USER_FUNC falls back to nulldrv_*. Real impls live
          * in app/Madeira/Winios/Winios.m and link in via Madeira.app. */
         if (winios_pCreateWindow)        winios_user_driver.pCreateWindow        = winios_drv_create_window;   /* [win-create] */
-        if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = winios_pDestroyWindow;
+        if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = ios_display_follow_enabled() ? winios_drv_destroy_window
+                                                                                                              : winios_pDestroyWindow;
         if (winios_pProcessEvents)       winios_user_driver.pProcessEvents       = winios_drv_process_events;
         if (winios_desktop_mode())       winios_user_driver.pSetCursor           = winios_drv_set_cursor;
         /* direct mode: inert (like winios_pSetCursor) until the app enables it */

@@ -20,6 +20,34 @@ void FixDepthStencilFormat(Texture *pTexture, MTL_DXGI_FORMAT_DESC &Desc) {
   }
 }
 
+
+/* fix/gpt-audit-20261227: view descriptors are built from LOGICAL D3D mip
+ * indices, but a mip-clamped texture physically lacks its top mipBias
+ * levels. Shift the range down and clamp to the physical level count, or
+ * newTextureView receives an out-of-range request and returns nil.
+ * Uploads already translate by mipBias (ml745); views did not. */
+static void AdjustViewMipRange(Texture *pTexture, TextureViewDescriptor &Descriptor) {
+  const uint32_t bias = pTexture->mipBias();
+  const uint32_t physical = pTexture->mipLevelCount();
+  if (bias) {
+    if (Descriptor.firstMiplevel >= bias) {
+      Descriptor.firstMiplevel -= bias;
+    } else {
+      uint32_t lost = bias - Descriptor.firstMiplevel;
+      Descriptor.firstMiplevel = 0;
+      Descriptor.miplevelCount = Descriptor.miplevelCount > lost ? Descriptor.miplevelCount - lost : 1;
+    }
+  }
+  if (physical) {
+    if (Descriptor.firstMiplevel >= physical)
+      Descriptor.firstMiplevel = physical - 1;
+    if (Descriptor.firstMiplevel + Descriptor.miplevelCount > physical)
+      Descriptor.miplevelCount = physical - Descriptor.firstMiplevel;
+    if (!Descriptor.miplevelCount)
+      Descriptor.miplevelCount = 1;
+  }
+}
+
 template <>
 HRESULT
 InitializeAndNormalizeViewDescriptor(
@@ -47,6 +75,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = ViewDesc.Texture1D.MipLevels;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -63,6 +92,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = ViewDesc.Texture1DArray.MipLevels;
       Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -91,6 +121,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = ViewDesc.Texture2D.MipLevels;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -120,6 +151,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = ViewDesc.Texture2DArray.MipLevels;
       Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -132,6 +164,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (TextureType == WMTTextureType2D) {
@@ -142,6 +175,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -156,6 +190,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (TextureType == WMTTextureType2DMultisampleArray) {
@@ -165,6 +200,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (TextureType == WMTTextureType2D) {
@@ -175,6 +211,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (TextureType == WMTTextureType2DArray) {
@@ -185,6 +222,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = ViewDesc.Texture2DMSArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -199,6 +237,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount =ViewDesc.Texture3D.MipLevels;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -214,6 +253,7 @@ InitializeAndNormalizeViewDescriptor(
                                                                : MiplevelCount - ViewDesc.TextureCube.MostDetailedMip;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 6;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -232,6 +272,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = ViewDesc.TextureCubeArray.MipLevels;
       Descriptor.firstArraySlice = ViewDesc.TextureCubeArray.First2DArrayFace;
       Descriptor.arraySize = ViewDesc.TextureCubeArray.NumCubes * 6;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -266,6 +307,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -280,6 +322,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = ViewDesc.Texture1DArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -307,6 +350,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -334,6 +378,7 @@ InitializeAndNormalizeViewDescriptor(
       Descriptor.miplevelCount = 1;
       Descriptor.firstArraySlice = ViewDesc.Texture2DArray.FirstArraySlice;
       Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -354,6 +399,7 @@ InitializeAndNormalizeViewDescriptor(
         Descriptor.miplevelCount = 1;
         Descriptor.firstArraySlice = 0;
         Descriptor.arraySize = 1;
+        AdjustViewMipRange(pTexture, Descriptor);
         return S_OK;
       }
       ERR("tex3d uav creation not properly handled: ", ViewDesc.Texture3D.FirstWSlice, ":", ViewDesc.Texture3D.WSize,
@@ -401,6 +447,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -417,6 +464,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.arraySize = ViewDesc.Texture1DArray.ArraySize;
       AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -449,6 +497,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
         AttachmentDesc.Width = std::max(1u, AttachmentDesc.Width >> 1);
         AttachmentDesc.Height = std::max(1u, AttachmentDesc.Height >> 1);
       }
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -466,6 +515,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.arraySize = ViewDesc.Texture2DArray.ArraySize;
       AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -479,6 +529,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (texture_type == WMTTextureType2D) {
@@ -490,6 +541,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.firstArraySlice = 0;
       Descriptor.arraySize = 1;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -506,6 +558,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.arraySize = 1;
       AttachmentDesc.RenderTargetArrayLength = 1;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (texture_type == WMTTextureType2DMultisampleArray) {
@@ -517,6 +570,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
       AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     if (texture_type == WMTTextureType2DArray) {
@@ -529,6 +583,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
       Descriptor.arraySize = ViewDesc.Texture2DMSArray.ArraySize;
       AttachmentDesc.RenderTargetArrayLength = Descriptor.arraySize;
       GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+      AdjustViewMipRange(pTexture, Descriptor);
       return S_OK;
     }
     break;
@@ -547,6 +602,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
         Descriptor.arraySize = 1;
         AttachmentDesc.DepthPlane = ViewDesc.Texture3D.FirstWSlice;
         GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+        AdjustViewMipRange(pTexture, Descriptor);
         return S_OK;
       }
       if (ViewDesc.Texture3D.FirstWSlice == 0) {
@@ -561,6 +617,7 @@ HRESULT InitializeAndNormalizeViewDescriptor(
         Descriptor.arraySize = 1;
         AttachmentDesc.RenderTargetArrayLength = ArraySize;
         GetRenderTargetSize(pTexture, Descriptor.firstMiplevel, AttachmentDesc);
+        AdjustViewMipRange(pTexture, Descriptor);
         return S_OK;
       }
       ERR("tex3d rtv creation not properly handled: ", ViewDesc.Texture3D.FirstWSlice, ":", ViewDesc.Texture3D.WSize,

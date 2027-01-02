@@ -583,7 +583,7 @@ MTLD3D9Device::MTLD3D9Device(
 ) :
     m_parent(parent),
     m_isEx(isEx),
-    m_multithread(behaviorFlags & D3DCREATE_MULTITHREADED),
+    m_multithread((behaviorFlags & D3DCREATE_MULTITHREADED) || env::getEnvVar("MADEIRA_D3D9_FORCE_MT") == "1"), // madeira [d9-batch]
     m_metalDevice(std::move(metalDevice)),
     m_dxmtQueue(std::make_unique<dxmt::CommandQueue>(m_metalDevice)),
     m_internalCmdLib(m_metalDevice),
@@ -1223,7 +1223,11 @@ MTLD3D9Device::drainPendingClear() {
   // one Clear encoder per bound colour target; each folds into the next
   // matching Render's loadAction.
   if (pc.color_valid) {
-    const bool srgb_write_pass = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
+    // madeira [d3d9-clear-srgb]: the state Clear was called with, not the one a
+    // later SetRenderState left (DXVK and the partial clear below read it in
+    // Clear). MADEIRA_D3D9_CLEAR_SRGB=0 is the old way.
+    static const bool clear_srgb = env::getEnvVar("MADEIRA_D3D9_CLEAR_SRGB") != "0";
+    const bool srgb_write_pass = clear_srgb ? pc.srgb_write : m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
     for (unsigned i = 0; i < D3D_MAX_SIMULTANEOUS_RENDERTARGETS; ++i) {
       MTLD3D9Surface *rt = m_renderTargets[i].ptr();
       if (!rt || IsNullFormat(rt->desc().Format))
@@ -1238,17 +1242,27 @@ MTLD3D9Device::drainPendingClear() {
       // GetRenderTargetView(srgb) the same way). Recall_sRGB_ForRenderTarget
       // returns the format unchanged when it has no sRGB pair, and strips the
       // X-format AlphaIsOne swizzle that would make the view sample-only.
-      auto effective_fmt = rt->metalPixelFormat();
-      if (srgb_write_pass)
-        effective_fmt = Recall_sRGB_ForRenderTarget(effective_fmt);
-      TextureViewKey rt_view = rt_tex->createView({
-          .format = effective_fmt,
-          .type = surface_view_type(rt_tex.ptr()),
-          .firstMiplevel = static_cast<uint16_t>(rt->mipLevel()),
-          .miplevelCount = 1,
-          .firstArraySlice = static_cast<uint16_t>(rt->arraySlice()),
-          .arraySize = 1,
-      });
+      TextureViewKey rt_view = rt_tex->fullView;
+      if (rt->mipLevel() == 0 && rt->arraySlice() == 0) {
+        if (srgb_write_pass) {
+          WMTPixelFormat base = rt_tex->pixelFormat();
+          WMTPixelFormat srgb = Recall_sRGB_ForRenderTarget(base);
+          if (srgb != base)
+            rt_view = rt_tex->checkViewUseFormat(rt_view, srgb);
+        }
+      } else {
+        auto effective_fmt = rt->metalPixelFormat();
+        if (srgb_write_pass)
+          effective_fmt = Recall_sRGB_ForRenderTarget(effective_fmt);
+        rt_view = rt_tex->createView({
+            .format = effective_fmt,
+            .type = surface_view_type(rt_tex.ptr()),
+            .firstMiplevel = static_cast<uint16_t>(rt->mipLevel()),
+            .miplevelCount = 1,
+            .firstArraySlice = static_cast<uint16_t>(rt->arraySlice()),
+            .arraySize = 1,
+        });
+      }
       WMTClearColor clear_color{pc.color[0], pc.color[1], pc.color[2], pc.color[3]};
       chunk->emitcc([rt_tex_cap = rt_tex, rt_view, clear_color](ArgumentEncodingContext &ctx) mutable {
         ctx.clearColor(std::move(rt_tex_cap), rt_view, 1, clear_color);
@@ -1416,8 +1430,11 @@ MTLD3D9Device::generateMipmaps(WMT::Texture texture, const Rc<dxmt::Texture> &al
   // standalone GenerateMipSubLevels call, which flushes any open batch first so
   // its regeneration lands after the draws already queued; Metal serialises the
   // chunks in submission order.
-  if (drain_pending_draws && !m_pendingOps.empty())
-    FlushDrawBatch();
+  if (drain_pending_draws) {
+    if (!m_pendingOps.empty())
+      FlushDrawBatch();
+    flushOpenWork();
+  }
 
   // Ride the arrival-order op stream rather than emitting the blit directly.
   // The mip-gen reads level 0, which a same-flush Unlock upload or StretchRect
@@ -1848,11 +1865,14 @@ MTLD3D9Device::QueryInterface(REFIID riid, void **ppvObject) {
   // ANGLE's libEGL asserts on a bare `((HRESULT)(result)) >= 0` with no output
   // of its own (Display.cpp:514, Don't Starve on iPadOS 15.6), so a refused
   // interface is invisible unless it is said here.
-  if (riid == __uuidof(IDirect3DDevice9Ex))
-    Logger::warn("d3d9: QueryInterface(IDirect3DDevice9Ex) refused -- this device "
-                 "was created through plain IDirect3D9, not IDirect3D9Ex");
-  else
-    Logger::warn("d3d9: QueryInterface refused an interface this device does not expose");
+  static std::atomic<uint32_t> s_qi_refused{0};
+  if (s_qi_refused.fetch_add(1, std::memory_order_relaxed) < 8) {
+    if (riid == __uuidof(IDirect3DDevice9Ex))
+      Logger::warn("d3d9: QueryInterface(IDirect3DDevice9Ex) refused -- this device "
+                   "was created through plain IDirect3D9, not IDirect3D9Ex");
+    else
+      Logger::warn("d3d9: QueryInterface refused an interface this device does not expose");
+  }
   return E_NOINTERFACE;
 }
 
@@ -3213,6 +3233,14 @@ MTLD3D9Device::CreateTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    /* Upstream 70371ad8 (0050-d3d9-autogen-mips): Levels 1 asks for the full
+     * generated mip chain just like 0 (skip depth and native-BC formats).
+     * env.MADEIRA_D3D9_AUTOGEN_FULL = 0 reverts to 1 level. */
+    static const bool autogen_full = env::getEnvVar("MADEIRA_D3D9_AUTOGEN_FULL") != "0";
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogen_full)
+      metal_levels = can_generate ? d3d9_full_mip_levels(Width, Height, 1) : 1;
   }
 
   // Packed-YUV SCRATCH texture: no Metal format, so there is no backing
@@ -3554,6 +3582,11 @@ MTLD3D9Device::CreateCubeTexture(
   uint32_t app_levels = real_levels;
   if (Usage & D3DUSAGE_AUTOGENMIPMAP) {
     app_levels = 1;
+    static const bool autogen_full = env::getEnvVar("MADEIRA_D3D9_AUTOGEN_FULL") != "0";
+    const bool compressed = (IsCompressedFormat(Format) || Is3DcFormat(Format)) && bcTexturesSupported();
+    const bool can_generate = !compressed && !IsDepthStencilFormat(Format);
+    if (autogen_full)
+      metal_levels = can_generate ? d3d9_full_mip_levels(EdgeLength, EdgeLength, 1) : 1;
   }
 
   // Packed-YUV SCRATCH cube: no Metal format, so mirror-only (null
@@ -5016,6 +5049,7 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
   obj_handle_t src_texture_handle = src->metalTexture().handle;
   obj_handle_t dst_buffer_handle = dst->metalBuffer().handle;
   uint32_t src_mip = src->mipLevel();
+  uint32_t src_slice = src->arraySlice();
   uint32_t dst_pitch = dst->pitch();
   uint32_t width = sd.Width;
   uint32_t height = sd.Height;
@@ -5040,13 +5074,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
     WMT::Reference<WMT::Buffer> dst_buf_retain(dst->metalBuffer());
     auto *chunk = m_dxmtQueue->CurrentChunk();
     chunk->emitcc([src_tex_retain = std::move(src_tex_retain), dst_buf_retain = std::move(dst_buf_retain),
-                   src_texture_handle, dst_buffer_handle, src_mip, dst_pitch, width, height, row_count, event_handle,
+                   src_texture_handle, dst_buffer_handle, src_mip, src_slice, dst_pitch, width, height, row_count, event_handle,
                    signal_seq](ArgumentEncodingContext &ctx) mutable {
       ctx.startBlitPass();
       auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
       cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
       cmd.src = src_texture_handle;
-      cmd.slice = 0;
+      cmd.slice = src_slice;
       cmd.level = src_mip;
       cmd.origin = WMTOrigin{0, 0, 0};
       cmd.size = WMTSize{width, height, 1};
@@ -5191,13 +5225,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
           const uint64_t slot_offset = static_cast<uint64_t>(slot) * kLateSlotStride;
           auto *late_chunk = m_dxmtQueue->CurrentChunk();
           late_chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, staging_handle,
-                              slot_offset, dst_pitch, width, height, row_count, src_mip, event_handle,
+                              slot_offset, dst_pitch, width, height, row_count, src_mip, src_slice, event_handle,
                               late_signal](ArgumentEncodingContext &ctx) mutable {
             ctx.startBlitPass();
             auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
             cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
             cmd.src = src_texture_handle;
-            cmd.slice = 0;
+            cmd.slice = src_slice;
             cmd.level = src_mip;
             cmd.origin = WMTOrigin{0, 0, 0};
             cmd.size = WMTSize{width, height, 1};
@@ -5232,13 +5266,13 @@ MTLD3D9Device::GetRenderTargetData(IDirect3DSurface9 *pRenderTarget, IDirect3DSu
 
   auto *chunk = m_dxmtQueue->CurrentChunk();
   chunk->emitcc([src_tex_retain = std::move(src_tex_retain), src_texture_handle, ring_buffer_handle, block_offset,
-                 dst_pitch, width, height, row_count, src_mip, event_handle,
+                 dst_pitch, width, height, row_count, src_mip, src_slice, event_handle,
                  signal_seq](ArgumentEncodingContext &ctx) mutable {
     ctx.startBlitPass();
     auto &cmd = ctx.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
     cmd.type = WMTBlitCommandCopyFromTextureToBuffer;
     cmd.src = src_texture_handle;
-    cmd.slice = 0;
+    cmd.slice = src_slice;
     cmd.level = src_mip;
     cmd.origin = WMTOrigin{0, 0, 0};
     cmd.size = WMTSize{width, height, 1};
@@ -5615,6 +5649,10 @@ MTLD3D9Device::stretchRectImpl(
           ssw.a == WMTTextureSwizzleZero))
       src_swizzle = ssw;
   }
+
+  if (!m_pendingOps.empty())
+    FlushDrawBatch();
+  flushOpenWork();
 
   // Queue the blit(s) into the arrival-order op stream (no per-call flush).
   switch (plan.kind) {
@@ -6778,6 +6816,7 @@ MTLD3D9Device::applyRedirectClearPending() {
   // A newer staged Clear for the current attachments wins per-field.
   if (pc.color_valid && !m_pendingClear.color_valid) {
     m_pendingClear.color_valid = true;
+    m_pendingClear.srgb_write = pc.srgb_write;
     for (int i = 0; i < 4; ++i)
       m_pendingClear.color[i] = pc.color[i];
   }
@@ -6881,12 +6920,15 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     Count = 0;
 
   { static unsigned madeira_clear_logged;
-    if (madeira_clear_logged < 64)
+    if (madeira_clear_logged < 256)
     {
       MTLD3D9Surface *rt0_log = m_renderTargets[0].ptr();
       madeira_clear_logged++;
-      Logger::warn(str::format("[d9-clear] flags=", Flags, " color=", (uint32_t)Color,
-          " rects=", Count, " rt0=", rt0_log ? rt0_log->desc().Width : 0, "x",
+      Logger::warn(str::format("[d9-clear] frame=", pal4_diag_frame_counter().load(std::memory_order_relaxed),
+          " flags=", Flags, " color=", (uint32_t)Color,
+          " rects=", Count, " rt0=", static_cast<const void *>(rt0_log),
+          " fmt=", rt0_log ? (int)rt0_log->desc().Format : 0, " ",
+          rt0_log ? rt0_log->desc().Width : 0, "x",
           rt0_log ? rt0_log->desc().Height : 0, " vp=", m_viewport.Width, "x", m_viewport.Height));
     }
   }
@@ -7008,6 +7050,7 @@ MTLD3D9Device::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR C
     if (Flags & D3DCLEAR_TARGET) {
       // Decode D3DCOLOR (0xAARRGGBB). DXVK DecodeD3DCOLOR same shape.
       m_pendingClear.color_valid = true;
+      m_pendingClear.srgb_write = m_renderStates[D3DRS_SRGBWRITEENABLE] != 0;
       m_pendingClear.color[0] = ((Color >> 16) & 0xFF) / 255.0;
       m_pendingClear.color[1] = ((Color >> 8) & 0xFF) / 255.0;
       m_pendingClear.color[2] = (Color & 0xFF) / 255.0;
@@ -8433,6 +8476,8 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
     rec.ds_w = d.Width;
     rec.ds_h = d.Height;
   }
+  DWORD t0_usage = 0;
+  uint32_t t0_pool = 0;
   if (MTLD3D9CommonTexture *t0 = m_textures[0].ptr()) {
     rec.tex0 = reinterpret_cast<uintptr_t>(t0);
     rec.tex0_format = static_cast<uint32_t>(t0->d3dFormat());
@@ -8445,13 +8490,15 @@ MTLD3D9Device::TraceBatchedDraw(BatchedDraw &draw) {
         rec.tex0_format = static_cast<uint32_t>(desc.Format);
         rec.tex0_w = desc.Width;
         rec.tex0_h = desc.Height;
+        t0_usage = desc.Usage;
+        t0_pool = static_cast<uint32_t>(desc.Pool);
       }
     }
   }
 
   char line[640];
   dxmt::FormatD9DrawTrace(line, sizeof line, rec);
-  Logger::warn(str::format("[d9-draw-trace] ", line));
+  Logger::warn(str::format("[d9-draw-trace] ", line, " t0u=", t0_usage, " t0p=", t0_pool, " tf=", m_renderStates[D3DRS_TEXTUREFACTOR]));
   m_drawTrace.ConsumeDraw();
 #endif
 }
@@ -11303,6 +11350,16 @@ MTLD3D9Device::ResolveBatchedDrawForChunk(
   // every POSITIONT draw takes the generated path whatever is bound.
   if (!decl || !rt0)
     return false;
+  /* madeira [d9-batch], here and in FlushDrawBatch. From BCD 0.1.1024 tools/patch-dxmt-d9-batch-safety.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only, additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-23.
+   * Two threads of one game in here at once (Grim Dawn, The Witcher 2) can leave a draw without its state, or an index past
+   * the end of the list. Such an entry is skipped; it was a crash. No off line: whole entries take the same path as before.
+   * MADEIRA_D3D9_FORCE_MT=1 (off unless set) locks the device for every call as well. */
+  if (!bd.pod_snapshot || !bd.pod_snapshot->render_states || !bd.pod_snapshot->sampler_states) {
+    static std::atomic<uint32_t> null_pod{0};
+    if (null_pod.fetch_add(1, std::memory_order_relaxed) < 8)
+      Logger::warn("[d9-batch] a draw without its state was skipped");
+    return false;
+  }
   // Read the flag the declaration derived at creation rather than rescanning
   // its elements: this runs on every draw with a shader bound, outside the
   // cluster cache, so the scan was the per-draw cost of a fixed property.
@@ -11823,6 +11880,12 @@ MTLD3D9Device::FlushDrawBatch() {
                         unsigned(PendingOpRef::SetRef) == 2,
                     "d9WalkRefIndexValid kind mapping drifted");
       if (ref.kind == PendingOpRef::SetRef) {
+        if (ref.index >= ref_ops.size()) {
+          static std::atomic<uint32_t> oob_ref{0};
+          if (oob_ref.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] SetRef past the end, skipped: index=", ref.index, " size=", ref_ops.size()));
+          continue;
+        }
         // Apply the ref-state mutation onto the persistent encode-side
         // mirror BEFORE any subsequent Draw reads it. The walker is the
         // sole writer of m_encodeSideRefs; mutating mid-encoder is safe
@@ -11832,6 +11895,12 @@ MTLD3D9Device::FlushDrawBatch() {
         continue;
       }
       if (ref.kind == PendingOpRef::Draw) {
+        if (ref.index >= draws.size()) {
+          static std::atomic<uint32_t> oob_draw{0};
+          if (oob_draw.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] Draw past the end, skipped: index=", ref.index, " size=", draws.size()));
+          continue;
+        }
         auto &bd = draws[ref.index];
         {
           // Reset before every resolve. The record is reused across draws to
@@ -11917,6 +11986,12 @@ MTLD3D9Device::FlushDrawBatch() {
         prev_attachments.resolved_rt_count = res.resolved_rt_count;
         prev_attachments.valid = true;
       } else { // Blit
+        if (ref.index >= blits.size()) {
+          static std::atomic<uint32_t> oob_blit{0};
+          if (oob_blit.fetch_add(1, std::memory_order_relaxed) < 8)
+            Logger::warn(str::format("[d9-batch] Blit past the end, skipped: index=", ref.index, " size=", blits.size()));
+          continue;
+        }
         auto &op = blits[ref.index];
         switch (op.kind) {
         case MTLD3D9Device::PendingBlitOp::Kind::Stretch:

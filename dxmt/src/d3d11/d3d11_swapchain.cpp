@@ -200,7 +200,21 @@ public:
     if (desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
       backbuffer_desc_.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
 
-    init_hr_ = ResizeBuffers(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    init_hr_ = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_UNKNOWN, desc_.Flags);
+    /* swap-retry-bgra8. From BCD 0.1.1024 tools/patch-dxmt-swap-init.py, copyright 2026 thebcd69 (BCD), GPL-3.0-only,
+     * additional terms in LICENSE-BCD.md; modified for Madeira 2026-12-24 (any program, by the switch alone). LEGO City
+     * Undercover asks for a window buffer in a format number that does not exist (0x81460001). Only after that creation has
+     * failed, and only for such a number, one plain BGRA8 buffer of the same size is tried. */
+    if (init_hr_ == E_FAIL && !backbuffer_ && uint32_t(pDesc->Format) > 0xffffu && desc_.Width && desc_.Height &&
+        desc_.Width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && desc_.Height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        desc_.SampleDesc.Count == 1 && !desc_.SampleDesc.Quality &&
+        (desc_.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT) && !(desc_.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)) {
+      const bool retry = env::getEnvVar("MADEIRA_SWAP_RETRY_BGRA8") == "1";
+      if (retry)
+        init_hr_ = ResizeBuffersBase(0, desc_.Width, desc_.Height, DXGI_FORMAT_B8G8R8A8_UNORM, desc_.Flags);
+      WARN("[swap-retry] the window buffer format ", uint32_t(pDesc->Format), " does not exist",
+           retry ? "; BGRA8 instead, hr=" : " (env.MADEIRA_SWAP_RETRY_BGRA8 = 1 tries BGRA8), hr=", uint32_t(init_hr_));
+    }
     if (FAILED(init_hr_)) {
       ERR("MTLD3D11SwapChain: initial ResizeBuffers failed hr=", (uint32_t)init_hr_);
       return;
@@ -253,7 +267,8 @@ public:
   HRESULT
   STDMETHODCALLTYPE
   Present(UINT sync_interval, UINT flags) final {
-    return Present1(sync_interval, flags, nullptr);
+    // hook-once: an overlay or mod that hooks both Present and Present1 must see one of them per frame.
+    return HookOnce() ? PresentBase(sync_interval, flags, nullptr) : Present1(sync_interval, flags, nullptr);
   };
 
   HRESULT
@@ -500,10 +515,26 @@ public:
     return S_OK;
   };
 
+  // From DXMT ca4f7fb (Feifan He): a method that can be hooked must not call another one that can.
+  // MADEIRA_DXMT_HOOK_ONCE=0 is the old way.
+  static bool
+  HookOnce() {
+    static const bool on = env::getEnvVar("MADEIRA_DXMT_HOOK_ONCE") != "0";
+    return on;
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+    return ResizeBuffersBase(BufferCount, Width, Height, Format, flags);
+  }
+
+  HRESULT
+  ResizeBuffersBase(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT flags) {
+    /* madeira [tex-limit]: refuse before the old buffer is let go */
+    if (TextureOverLimit(D3D11_RESOURCE_DIMENSION_TEXTURE2D, Width, Height, 1, 1))
+      return DXGI_ERROR_INVALID_CALL;
     // 0 表示沿用原数量。仅为 blt SEQUENTIAL 补独立缓冲，其他模式保持原路径。
     if (BufferCount > 16)
       return DXGI_ERROR_INVALID_CALL;
@@ -805,6 +836,11 @@ public:
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
            const DXGI_PRESENT_PARAMETERS *pPresentParameters) final {
+    return PresentBase(SyncInterval, PresentFlags, pPresentParameters);
+  }
+
+  HRESULT
+  PresentBase(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters) {
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
@@ -1088,7 +1124,14 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  SetRotation(DXGI_MODE_ROTATION Rotation) final { IMPLEMENT_ME; };
+  SetRotation(DXGI_MODE_ROTATION Rotation) final {
+    /* Upstream b1dc67ca (0083-dxmt-swapchain-rotation): accept IDENTITY/UNSPECIFIED
+     * so SDL2's D3D11 renderer does not abort on swapchain creation. */
+    const bool plain = Rotation == DXGI_MODE_ROTATION_UNSPECIFIED || Rotation == DXGI_MODE_ROTATION_IDENTITY;
+    if (!plain)
+      ERR("[swapchain-rotation] refused rotation ", (unsigned)Rotation);
+    return plain ? S_OK : DXGI_ERROR_INVALID_CALL;
+  };
 
   HRESULT
   STDMETHODCALLTYPE
@@ -1170,7 +1213,8 @@ public:
                          const UINT *pCreationNodeMask,
                          IUnknown *const *ppPresentQueue) override {
     WARN("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
-    return ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
+    return HookOnce() ? ResizeBuffersBase(BufferCount, Width, Height, Format, SwapChainFlags)
+                      : ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
   }
 
   HRESULT STDMETHODCALLTYPE
