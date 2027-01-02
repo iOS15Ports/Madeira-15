@@ -2,6 +2,7 @@
 #include "dxmt_residency.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
+#include <cstdio>
 #include <cassert>
 #include "dxmt_mem_census.hpp"
 
@@ -61,6 +62,18 @@ TextureView::TextureView(TextureAllocation *allocation, TextureViewKey key, Text
       descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize, descriptor.swizzle, gpuResourceID
   );
+  if (!texture) {
+    /* fix/dxmt-empty-desktop: a null view binds as sampling nothing; the
+     * winemetal layer logs its nil (local fallback / remote), this names the
+     * DXMT descriptor that produced it. Rate-limited. */
+    static std::atomic<unsigned> view_null_n{0};
+    unsigned vn = view_null_n.fetch_add(1, std::memory_order_relaxed);
+    if (vn < 12 || (vn & 0xff) == 0)
+      fprintf(stderr, "[tex-view-null] #%u fmt=%u type=%u levels=%u+%u slices=%u+%u plane=%u\n",
+              vn, (unsigned)descriptor.format, (unsigned)descriptor.type,
+              descriptor.firstMiplevel, descriptor.miplevelCount,
+              descriptor.firstArraySlice, descriptor.arraySize, descriptor.plane);
+  }
 }
 
 TextureAllocation::TextureAllocation(
