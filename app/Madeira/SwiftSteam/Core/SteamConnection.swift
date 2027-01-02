@@ -133,18 +133,40 @@ actor SteamConnection {
         task.resume()
 
         // Verify the connection completed (WebSocket handshake + ping round-trip)
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                task.sendPing { error in
-                    if let error {
-                        cont.resume(throwing: error)
-                    } else {
-                        cont.resume()
+        // with a 5s connect deadline so a stalled CM server fails over quickly
+        // without shortening the lifetime of an already-established WebSocket.
+        final class OnceFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func markDone() { lock.lock(); done = true; lock.unlock() }
+            var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
+        }
+        let connected = OnceFlag()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        task.sendPing { error in
+                            if let error {
+                                cont.resume(throwing: error)
+                            } else {
+                                connected.markDone()
+                                cont.resume()
+                            }
+                        }
+                    }
+                } onCancel: {
+                    if !connected.isDone {
+                        task.cancel(with: .goingAway, reason: nil)
                     }
                 }
             }
-        } onCancel: {
-            task.cancel(with: .goingAway, reason: nil)
+            group.addTask {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            try await group.next()
         }
     }
 
