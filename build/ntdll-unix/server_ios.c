@@ -6919,9 +6919,10 @@ void server_init_process_done(void)
                              name, dock_inst ? dock_inst : "(unset)",
                              skip ? skip : "(unset)", skip_this ? ", skipping with exit 0" : "" );
                     /* #82 opt-in (default off): only the exact x86 vcredist
-                     * that stack-overflows under FEX; exit this pseudo-process
-                     * only (process_exit_wrapper), never the shared host. */
-                    if (skip_this) process_exit_wrapper( 0 );
+                     * that stack-overflows under FEX; exit this child
+                     * pseudo-process cleanly with exit code 0 in wineserver,
+                     * never touching the shared host. */
+                    if (skip_this) NtTerminateProcess( NtCurrentProcess(), 0 );
                     break;
                 }
             }

@@ -83,11 +83,29 @@ enum BCDLaunch {
         }
     }
 
+    /// Per-game encoding / code page (Game details › Compatibility › Encoding):
+    /// nil follows system language (Simplified Chinese -> 936, Japanese -> 932).
+    /// Always clears stale locale overrides from an earlier launch so games do
+    /// not pollute each other via process env or the shared prefix.
+    static func applyCodepage(_ codepage: String?, japanese: Bool) {
+        let effective: String? = (codepage?.isEmpty == false) ? codepage : (japanese ? "932" : nil)
+        unsetenv("LC_ALL"); unsetenv("LANG"); unsetenv("MADEIRA_NLS_EXTRA")
+        if let cp = effective, ["936", "932", "1252"].contains(cp) {
+            setenv("MADEIRA_CODEPAGE", cp, 1)
+            if cp == "932" { setenv("MADEIRA_JAPANESE", "1", 1) }
+            else { unsetenv("MADEIRA_JAPANESE") }
+        } else {
+            unsetenv("MADEIRA_CODEPAGE")
+            applyJapanese(false)
+        }
+    }
+
     /// A start from upstream's library: this game's madeira-bcd options. The
     /// FPS limit is the entry's (upstream's FPS picker, which offers 40 FPS too).
     static func applyLibrary(_ entry: LibraryEntry) {
         if entry.desktop == true {
             applyExtras(avx: false, wineVCRT: false, nvidia: false, profile: nil)
+            applyCodepage(nil, japanese: false)
             return
         }
         let path = entry.windowsPath
@@ -98,17 +116,20 @@ enum BCDLaunch {
         let olderNvidia = card == nil && LibraryPrefs.olderNvidia(path)
         applyExtras(avx: LibraryPrefs.avx(path), wineVCRT: LibraryPrefs.wineVCRT(path),
                     nvidia: nvidia, olderNvidia: olderNvidia, card: card, profile: profile)
-        applyJapanese(LibraryPrefs.japanese(path))
+        let cp = LibraryPrefs.codepage(path)
+        let jp = LibraryPrefs.japanese(path)
+        applyCodepage(cp, japanese: jp)
         if let appID = entry.steamAppID {
             if let card { D3D9Identity.syncGamePrefs(appID: appID, card: card) }
             else { D3D9Identity.syncGamePrefs(appID: appID, olderNvidia: olderNvidia) }
         }
         let program = path.split(separator: "\\").last.map(String.init) ?? path
         let cardLog = card.map { $0.id + " " + $0.vendorHex + ":" + $0.deviceHex } ?? "-"
+        let cpLog = cp ?? (jp ? "932(legacy)" : "auto")
         LogStore.shared.log("[bcd] library launch \(program): avx=\(LibraryPrefs.avx(path) ? 1 : 0) "
                             + "wine-vcrt=\(LibraryPrefs.wineVCRT(path) ? 1 : 0) nvidia=\(nvidia ? 1 : 0) "
                             + "older-nvidia=\(olderNvidia ? 1 : 0) gpu-card=\(cardLog) "
-                            + "japanese=\(LibraryPrefs.japanese(path) ? 1 : 0) "
+                            + "codepage=\(cpLog) japanese=\(jp ? 1 : 0) "
                             + "game-config=\(profile.hasSettings ? 1 : 0)")
     }
 

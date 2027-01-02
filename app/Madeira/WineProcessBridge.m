@@ -606,6 +606,57 @@ static int madeira_japanese_on(void)
     return 0;
 }
 
+static int madeira_parse_codepage(const char *s)
+{
+    if (!s || !*s) return 0;
+    int cp = atoi(s);
+    if (cp == 936 || cp == 932 || cp == 1252) return cp;
+    return 0;
+}
+
+static int madeira_explicit_codepage(void)
+{
+    int cp = madeira_parse_codepage(getenv("MADEIRA_CODEPAGE"));
+    if (cp) return cp;
+    char v[16];
+    if (madeira_cfg_get("env.MADEIRA_CODEPAGE", v, sizeof v)) {
+        cp = madeira_parse_codepage(v);
+        if (cp) return cp;
+    }
+    if (madeira_japanese_on()) return 932;
+    return 0;
+}
+
+static int madeira_system_default_codepage(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        NSString *preferred = ([NSLocale preferredLanguages].firstObject ?: @"").lowercaseString;
+        if ([preferred hasPrefix:@"ja"]) {
+            cached = 932;
+        } else if ([preferred hasPrefix:@"zh-hans"] ||
+                   [preferred hasPrefix:@"zh_cn"] ||
+                   [preferred hasPrefix:@"zh-cn"] ||
+                   ([preferred hasPrefix:@"zh"] &&
+                    ![preferred hasPrefix:@"zh-hant"] &&
+                    ![preferred hasPrefix:@"zh-tw"] &&
+                    ![preferred hasPrefix:@"zh-hk"] &&
+                    ![preferred hasPrefix:@"zh_tw"] &&
+                    ![preferred hasPrefix:@"zh_hk"])) {
+            cached = 936;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached;
+}
+
+static int madeira_target_codepage(void)
+{
+    int cp = madeira_explicit_codepage();
+    return cp ? cp : madeira_system_default_codepage();
+}
+
 static NSString *madeira_reg_escape(NSString *s)
 {
     /* Wine's registry text format: \ and " are escaped, characters above 0x7f as \xNNNN */
@@ -622,7 +673,7 @@ static NSString *madeira_reg_escape(NSString *s)
 
 static void madeira_japanese_prefix(NSString *prefix)
 {
-    if (!madeira_japanese_on()) return;
+    if (madeira_target_codepage() != 932) return;
     extern void ws_log(const char *fmt, ...);
     NSFileManager *fm = [NSFileManager defaultManager];
 
@@ -716,28 +767,22 @@ static void madeira_japanese_prefix(NSString *prefix)
  * iOS host normally starts at western 1252, so GBK game bytes are decoded as
  * western/Cyrillic glyphs.  Migrate both new and existing prefixes before the
  * wineserver reads the registry. */
+/* Seed a fresh Wine prefix's default ANSI/OEM code page from the iOS system
+ * language ONLY when the registry still holds Wine's untouched western defaults
+ * (1252 / 000 / 0409). Per-game code page overrides are exported strictly via
+ * session env (MADEIRA_CODEPAGE -> LANG / LC_ALL / MADEIRA_NLS_EXTRA) so games
+ * sharing a prefix never overwrite or pollute each other's registry values. */
 static void madeira_force_gbk_codepage(NSString *prefix)
 {
-    /* #12: Japanese mode must not leave the registry saying GBK while
-     * LC_ALL says 932. Write the Japanese values then; when it is off keep the
-     * original GBK pairs only, never rewrite Japanese values back on an
-     * ordinary launch (shared prefix). */
-    BOOL jp = madeira_japanese_on();
-    NSArray<NSArray<NSString *> *> *pairs = jp ? @[
+    int sys_cp = madeira_system_default_codepage();
+    if (sys_cp != 936 && sys_cp != 932) return;
+    NSArray<NSArray<NSString *> *> *pairs = (sys_cp == 932) ? @[
         @[@"\"ACP\"=\"1252\"",          @"\"ACP\"=\"932\""],
-        @[@"\"ACP\"=\"936\"",           @"\"ACP\"=\"932\""],
         @[@"\"OEMCP\"=\"000\"",         @"\"OEMCP\"=\"932\""],
-        @[@"\"OEMCP\"=\"936\"",         @"\"OEMCP\"=\"932\""],
         @[@"\"MACCP\"=\"10000\"",       @"\"MACCP\"=\"10001\""],
-        @[@"\"MACCP\"=\"10008\"",       @"\"MACCP\"=\"10001\""],
         @[@"\"Default\"=\"0409\"",      @"\"Default\"=\"0411\""],
-        @[@"\"Default\"=\"0804\"",      @"\"Default\"=\"0411\""],
         @[@"@=\"00000409\"",            @"@=\"00000411\""],
-        @[@"@=\"00000804\"",            @"@=\"00000411\""],
         @[@"\"Locale\"=\"00000c00\"",   @"\"Locale\"=\"00000411\""],
-        @[@"\"Locale\"=\"00000804\"",   @"\"Locale\"=\"00000411\""],
-        @[@"\"LocaleName\"=\"zh-Hans-HK\"", @"\"LocaleName\"=\"ja-JP\""],
-        @[@"\"LocaleName\"=\"zh-CN\"",  @"\"LocaleName\"=\"ja-JP\""],
     ] : @[
         @[@"\"ACP\"=\"1252\"",          @"\"ACP\"=\"936\""],
         @[@"\"OEMCP\"=\"000\"",         @"\"OEMCP\"=\"936\""],
@@ -750,7 +795,7 @@ static void madeira_force_gbk_codepage(NSString *prefix)
     for (NSString *reg in @[@"system.reg", @"user.reg"]) {
         NSString *path = [prefix stringByAppendingPathComponent:reg];
         int hits = ios_reg_replace_pairs(path, pairs);
-        if (hits) LOG("codepage: %{public}s -> %s, %d replacement(s)", reg.UTF8String,
+        if (hits) LOG("codepage: seeded fresh %{public}s -> system default cp%d, %d replacement(s)", reg.UTF8String, sys_cp, hits);
     }
 }
 
@@ -2392,37 +2437,42 @@ static void *wine_process_thread(void *arg) {
                     LOG("game config env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
                     fprintf(stderr, "[madeira-env] game %s=%s\n", k.UTF8String, v.UTF8String);
                 }
-                /* Chinese systems: Wine has no iOS system locale to read, and a
-                 * C locale leaves the Windows ANSI codepage at 1252, so legacy
-                 * Chinese games draw mojibake. Default both names when neither
-                 * was set above: setlocale(LC_ALL, "") fails on iOS (there are
-                 * no locale files), so ntdll's unix_to_win_locale falls back to
-                 * LC_ALL and both have to name the locale. An explicit
-                 * env.LANG/env.LC_ALL line in madeira.cfg or a library game's
-                 * own config still wins -- those were exported just above. */
-                if (!getenv("LANG") && !getenv("LC_ALL")) {
-                    static int system_is_chinese = -1;
-                    if (system_is_chinese < 0) {
-                        NSString *preferred = [NSLocale preferredLanguages].firstObject ?: @"";
-                        system_is_chinese = [preferred hasPrefix:@"zh"] ? 1 : 0;
-                    }
-                    if (system_is_chinese) {
+                /* Encoding / code page: per-game MADEIRA_CODEPAGE (or legacy
+                 * MADEIRA_JAPANESE) applies strictly to this session via LANG/LC_ALL.
+                 * When unset, follow the iOS system language (Simplified Chinese ->
+                 * cp936, Japanese -> cp932), leaving any explicit env.LANG/env.LC_ALL
+                 * from madeira.cfg or the game's own config untouched. */
+                {
+                    int explicit_cp = madeira_explicit_codepage();
+                    if (explicit_cp == 932) {
+                        const char *lc = getenv("LC_ALL");
+                        if (!lc || strncmp(lc, "ja", 2)) setenv("LC_ALL", "ja_JP.UTF-8", 1);
+                        setenv("LANG", getenv("LC_ALL"), 1);
+                        setenv("MADEIRA_NLS_EXTRA", "1", 1);
+                        fprintf(stderr, "[codepage] LC_ALL=%s MADEIRA_NLS_EXTRA=1 (per-game cp932)\n", getenv("LC_ALL"));
+                    } else if (explicit_cp == 936) {
                         setenv("LANG", "zh_CN.GBK", 1);
                         setenv("LC_ALL", "zh_CN.GBK", 1);
-                        fprintf(stderr, "[madeira-env] locale: LANG=LC_ALL=zh_CN.GBK "
-                                "(system language is Chinese)\n");
+                        setenv("MADEIRA_NLS_EXTRA", "1", 1);
+                        fprintf(stderr, "[codepage] LANG=LC_ALL=zh_CN.GBK MADEIRA_NLS_EXTRA=1 (per-game cp936)\n");
+                    } else if (explicit_cp == 1252) {
+                        setenv("LANG", "en_US.UTF-8", 1);
+                        setenv("LC_ALL", "en_US.UTF-8", 1);
+                        fprintf(stderr, "[codepage] LANG=LC_ALL=en_US.UTF-8 (per-game cp1252)\n");
+                    } else if (!getenv("LANG") && !getenv("LC_ALL")) {
+                        int sys_cp = madeira_system_default_codepage();
+                        if (sys_cp == 936) {
+                            setenv("LANG", "zh_CN.GBK", 1);
+                            setenv("LC_ALL", "zh_CN.GBK", 1);
+                            setenv("MADEIRA_NLS_EXTRA", "1", 1);
+                            fprintf(stderr, "[codepage] LANG=LC_ALL=zh_CN.GBK MADEIRA_NLS_EXTRA=1 (system language is Simplified Chinese)\n");
+                        } else if (sys_cp == 932) {
+                            setenv("LANG", "ja_JP.UTF-8", 1);
+                            setenv("LC_ALL", "ja_JP.UTF-8", 1);
+                            setenv("MADEIRA_NLS_EXTRA", "1", 1);
+                            fprintf(stderr, "[codepage] LANG=LC_ALL=ja_JP.UTF-8 MADEIRA_NLS_EXTRA=1 (system language is Japanese)\n");
+                        }
                     }
-                }
-                /* Japanese locale (madeira_japanese_prefix above): Wine's system and user
-                 * locale ja-JP (ANSI/OEM code page 932) and the extra code page tables. A
-                 * Japanese LC_ALL the config already chose (ja_JP.SJIS, ...) is kept. */
-                if (madeira_japanese_on()) {
-                    const char *lc = getenv("LC_ALL");
-                    if (!lc || strncmp(lc, "ja", 2)) setenv("LC_ALL", "ja_JP.UTF-8", 1);
-                    setenv("LANG", getenv("LC_ALL"), 1);
-                    setenv("MADEIRA_NLS_EXTRA", "1", 1);
-                    fprintf(stderr, "[japanese] LC_ALL=%s MADEIRA_NLS_EXTRA=1: Japanese system locale, code page 932\n",
-                            getenv("LC_ALL"));
                 }
                 {   /* madeira-bcd: the server's per-launch switches (fd_ios.c, request_ios.c) */
                     const char *ef = getenv("MADEIRA_SRV_ECO_FOLLOW");   /* 1: the server thread runs at utility QoS while ECO is on */
