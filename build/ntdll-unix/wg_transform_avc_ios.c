@@ -681,8 +681,14 @@ static NTSTATUS avc_video_read( struct avc_transform *t, struct wg_sample *sampl
         return STATUS_SUCCESS;
     }
 
+    static int s_px_diag = -1;
     static unsigned s_px_log = 0;
-    if (__sync_fetch_and_add( &s_px_log, 1 ) < 8)
+    if (s_px_diag < 0)
+    {
+        const char *e = getenv( "MADEIRA_DIAG" );
+        s_px_diag = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
+    if (s_px_diag && __sync_fetch_and_add( &s_px_log, 1 ) < 8)
     {
         UINT32 sy, sx, y_min = 255, y_max = 0, u_min = 255, u_max = 0, v_min = 255, v_max = 0;
         UINT64 y_sum = 0, u_sum = 0, v_sum = 0, y_n = 0, uv_n = 0;

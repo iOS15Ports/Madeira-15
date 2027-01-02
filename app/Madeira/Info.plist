@@ -57,6 +57,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>MadeiraBuildChannel</key>
+	<string>$(MADEIRA_BUILD_CHANNEL)</string>
 	<key>GCSupportsGameMode</key>
 	<true/>
 	<key>LSSupportsGameMode</key>
